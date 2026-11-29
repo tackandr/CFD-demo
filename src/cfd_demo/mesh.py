@@ -1,4 +1,4 @@
-"""Conforming triangle meshes with tagged boundaries (ADR 0007).
+"""Conforming triangle meshes with tagged boundaries (ADRs 0007 and 0012).
 
 All mesh processing happens on the host in NumPy float64. Elements list their
 vertices counterclockwise; local face ``f`` joins local vertices ``f`` and
@@ -110,6 +110,29 @@ def rectangle_mesh(
         "right": np.stack([index(nx, rows), index(nx, rows + 1)], axis=-1),
     }
     return TriangleMesh(vertices=vertices, elements=elements, boundary_edges=boundary_edges)
+
+
+def sheared_rectangle_mesh(
+    nx: int,
+    ny: int,
+    x_range: tuple[float, float] = (0.0, 1.0),
+    y_range: tuple[float, float] = (0.0, 1.0),
+    slope: float = 0.0,
+) -> TriangleMesh:
+    """:func:`rectangle_mesh` with every vertex mapped by the shear
+    ``(x, y) -> (x, y + slope * x)`` (ADR 0012).
+
+    Element ordering, the diagonal, and the boundary tags ``left``, ``right``,
+    ``bottom``, and ``top`` are those of :func:`rectangle_mesh`; ``bottom`` and
+    ``top`` become lines of the given slope. The shear has unit determinant,
+    so orientation and element areas are unchanged.
+    """
+    if not np.isfinite(slope):
+        raise ValueError("slope must be finite.")
+    mesh = rectangle_mesh(nx, ny, x_range, y_range)
+    vertices = np.array(mesh.vertices)
+    vertices[:, 1] += slope * vertices[:, 0]
+    return TriangleMesh(vertices=vertices, elements=mesh.elements, boundary_edges=mesh.boundary_edges)
 
 
 @dataclass(frozen=True, eq=False)
