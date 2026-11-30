@@ -9,8 +9,14 @@ dependencies = [
     "numpy>=2.2",
 ]
 
+[project.optional-dependencies]
+plot = [
+    "matplotlib>=3.10",
+]
+
 [dependency-groups]
 dev = [
+    "matplotlib>=3.10",
     "pytest>=8",
 ]
 

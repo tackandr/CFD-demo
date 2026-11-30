@@ -16,6 +16,10 @@ The project uses [uv](https://docs.astral.sh/uv/) (ADR 0006) and needs Python
 uv sync
 ```
 
+Plotting (ADR 0013) needs matplotlib, which is an optional extra. `uv sync`
+installs it for development; users of the package can add it with
+`uv sync --extra plot`.
+
 ## Tests
 
 ```sh
@@ -59,6 +63,24 @@ The domain is the unit square sheared so that its bottom follows the wall
 boundaries take the exact solution, and the default end time is long enough
 for the flow to become steady.
 
+`plot_oblique_shock` draws a field of the solution with matplotlib (ADR 0013).
+`field` is one of `density`, `pressure`, `mach`, `u`, or `v`. It draws each
+element separately, so the discontinuities across element faces stay visible,
+and overlays the wall and the exact shock line. It returns the axes; showing or
+saving the figure is up to the caller:
+
+```python
+import matplotlib.pyplot as plt
+
+from cfd_demo.plotting import plot_oblique_shock
+
+ax = plot_oblique_shock(case, result.state, "density")
+plt.show()  # or ax.figure.savefig("density.png")
+```
+
+Pass `ax=` to draw on existing axes, `show_mesh=True` to add the element edges,
+and `show_exact_shock=False` to hide the exact shock line.
+
 ## Layout
 
 | Path | Contents |
@@ -70,5 +92,6 @@ for the flow to become steady.
 | `src/cfd_demo/limiting.py` | Troubled-cell and positivity limiting (ADR 0010) |
 | `src/cfd_demo/time_integration.py`, `solver.py` | SSP-RK3 integration and the solver driver (ADR 0009) |
 | `src/cfd_demo/cases.py` | The Sod shock tube (ADR 0005) and oblique shock (ADR 0011) setups |
+| `src/cfd_demo/plotting.py` | The matplotlib oblique shock plot, an optional extra (ADR 0013) |
 | `tests/unit/` | Unit tests of the components above |
 | `tests/verification/` | The ADR 0005 and ADR 0011 verification cases with independent exact solutions |
