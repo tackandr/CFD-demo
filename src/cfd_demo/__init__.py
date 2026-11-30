@@ -21,6 +21,7 @@ from .cases import (  # noqa: E402
 from .fluxes import INTERFACE_FLUXES, get_interface_flux  # noqa: E402
 from .limiters import LIMITER_FUNCTIONS, get_limiter_function  # noqa: E402
 from .mesh import TriangleMesh, rectangle_mesh, sheared_rectangle_mesh  # noqa: E402
+from .refinement import RefinementResult, refine_by_gradient  # noqa: E402
 from .solver import EulerSolver, RunResult, SolverConfig, SolverError  # noqa: E402
 
 __all__ = [
@@ -31,6 +32,7 @@ __all__ = [
     "FixedState",
     "ObliqueShock",
     "ObliqueShockCase",
+    "RefinementResult",
     "RunResult",
     "SlipWall",
     "SodShockTube",
@@ -44,6 +46,7 @@ __all__ = [
     "oblique_shock_final_time",
     "oblique_shock_solution",
     "rectangle_mesh",
+    "refine_by_gradient",
     "sheared_rectangle_mesh",
     "sod_shock_tube",
 ]

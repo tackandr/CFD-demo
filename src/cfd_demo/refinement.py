@@ -1,0 +1,240 @@
+"""Gradient-based local mesh refinement with red-green closure (ADR 0014).
+
+Elements with a large density gradient are split into four triangles (red
+refinement). Neighbors are split as needed to keep the mesh conforming (ADR
+0007): an element with one split edge is bisected (green), and an element with
+two or three split edges is split into four. The nodal solution is transferred
+by restricting each parent's degree-four polynomial to its children.
+
+Everything runs on the host in NumPy float64.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+
+from .mesh import NUM_FACES, TriangleMesh, element_geometry, node_coordinates
+from .reference_element import ReferenceTriangle, build_reference_triangle, vandermonde_2d
+
+# Indicators at most this multiple of max|rho| / h_min are round-off (ADR 0014).
+ROUNDOFF_FACTOR = 1e-10
+
+
+def _read_only(array: np.ndarray) -> np.ndarray:
+    array = np.array(array, copy=True)
+    array.setflags(write=False)
+    return array
+
+
+@dataclass(frozen=True, eq=False)
+class RefinementResult:
+    """Outcome of :func:`refine_by_gradient`.
+
+    Attributes:
+        mesh: The refined conforming mesh, with the boundary tags of the input.
+        state: Transferred nodal state, shape (Np, K_new, 4).
+        parent: Index of the old element containing each new element, (K_new,).
+        indicator: Maximum nodal density-gradient magnitude per old element, (K,).
+        marked: Old elements marked by the indicator, (K,) bool. Closure may
+            split further elements.
+    """
+
+    mesh: TriangleMesh
+    state: np.ndarray
+    parent: np.ndarray
+    indicator: np.ndarray
+    marked: np.ndarray
+
+
+def _check_state(mesh: TriangleMesh, reference: ReferenceTriangle, state) -> np.ndarray:
+    state = np.asarray(state, dtype=np.float64)
+    if state.ndim != 3 or state.shape[:2] != (reference.num_nodes, mesh.num_elements):
+        raise ValueError(f"state must have shape ({reference.num_nodes}, {mesh.num_elements}, nvar).")
+    if not np.all(np.isfinite(state)):
+        raise ValueError("state must be finite.")
+    return state
+
+
+def gradient_indicator(mesh: TriangleMesh, state, reference: ReferenceTriangle | None = None) -> np.ndarray:
+    """Maximum over each element's nodes of the density gradient magnitude.
+
+    ``state`` is the nodal conserved state of shape (Np, K, nvar) with density
+    as component 0. The gradient is evaluated with the nodal differentiation
+    matrices and the constant geometric factors of each element (ADR 0008).
+    """
+    reference = reference or build_reference_triangle()
+    rho = _check_state(mesh, reference, state)[..., 0]
+    geometry = element_geometry(mesh)
+    rho_r, rho_s = reference.dr @ rho, reference.ds @ rho
+    rho_x = geometry.rx * rho_r + geometry.sx * rho_s
+    rho_y = geometry.ry * rho_r + geometry.sy * rho_s
+    return np.hypot(rho_x, rho_y).max(axis=0)
+
+
+def refine_elements(mesh: TriangleMesh, marked) -> tuple[TriangleMesh, np.ndarray]:
+    """Split the ``marked`` elements into four and close the mesh (ADR 0014).
+
+    Returns the refined mesh and ``parent``, the old element index of each new
+    element. Children of one parent are contiguous, in the order of their
+    parents. Split boundary edges keep their tag.
+    """
+    marked = np.asarray(marked, dtype=bool)
+    num_elements = mesh.num_elements
+    if marked.shape != (num_elements,):
+        raise ValueError(f"marked must have shape ({num_elements},).")
+    elements = mesh.elements
+    num_vertices = len(mesh.vertices)
+
+    keys = np.sort(np.stack([elements, np.roll(elements, -1, axis=1)], axis=-1).reshape(-1, 2), axis=1)
+    edges, edge_of_face = np.unique(keys, axis=0, return_inverse=True)
+    edge_of_face = edge_of_face.reshape(num_elements, NUM_FACES)
+
+    split = np.zeros(len(edges), dtype=bool)
+    split[edge_of_face[marked]] = True
+    while True:
+        promoted = split[edge_of_face].sum(axis=1) >= 2
+        closed = split.copy()
+        closed[edge_of_face[promoted]] = True
+        if np.array_equal(closed, split):
+            break
+        split = closed
+
+    midpoint_vertex = np.full(len(edges), -1, dtype=np.int64)
+    midpoint_vertex[split] = num_vertices + np.arange(np.count_nonzero(split))
+    midpoints = 0.5 * (mesh.vertices[edges[split, 0]] + mesh.vertices[edges[split, 1]])
+    vertices = np.concatenate([mesh.vertices, midpoints])
+
+    num_split = split[edge_of_face].sum(axis=1)
+    red = num_split == NUM_FACES
+    green = num_split == 1
+    num_children = np.where(red, 4, np.where(green, 2, 1))
+    first_child = np.cumsum(num_children) - num_children
+    children = np.empty((int(num_children.sum()), 3), dtype=np.int64)
+
+    plain = ~(red | green)
+    children[first_child[plain]] = elements[plain]
+
+    # m[:, i] is the midpoint of the edge from local vertex i to i + 1.
+    m = midpoint_vertex[edge_of_face]
+    v0, v1, v2 = elements[:, 0], elements[:, 1], elements[:, 2]
+    m0, m1, m2 = m[:, 0], m[:, 1], m[:, 2]
+    first = first_child[red]
+    children[first] = np.stack([v0, m0, m2], axis=-1)[red]
+    children[first + 1] = np.stack([m0, v1, m1], axis=-1)[red]
+    children[first + 2] = np.stack([m2, m1, v2], axis=-1)[red]
+    children[first + 3] = np.stack([m0, m1, m2], axis=-1)[red]
+
+    # Bisect a green element through the midpoint of its split edge f.
+    face = np.argmax(split[edge_of_face], axis=1)[green]
+    rows = np.arange(num_elements)[green]
+    a, b, c = (elements[rows, (face + k) % NUM_FACES] for k in range(3))
+    mid = m[rows, face]
+    first = first_child[green]
+    children[first] = np.stack([a, mid, c], axis=-1)
+    children[first + 1] = np.stack([mid, b, c], axis=-1)
+
+    parent = np.repeat(np.arange(num_elements), num_children)
+
+    edge_keys = edges[:, 0] * num_vertices + edges[:, 1]
+    boundary_edges = {}
+    for tag, pairs in mesh.boundary_edges.items():
+        low, high = pairs.min(axis=1), pairs.max(axis=1)
+        position = np.searchsorted(edge_keys, low * num_vertices + high)
+        position = np.minimum(position, len(edge_keys) - 1)
+        if len(pairs) and np.any(edge_keys[position] != low * num_vertices + high):
+            raise ValueError(f"Boundary edges tagged {tag!r} are not edges of any element.")
+        halves = split[position]
+        mid = midpoint_vertex[position][halves]
+        cut = pairs[halves]
+        boundary_edges[tag] = np.concatenate(
+            [
+                pairs[~halves],
+                np.stack([cut[:, 0], mid], axis=-1),
+                np.stack([mid, cut[:, 1]], axis=-1),
+            ]
+        )
+    return TriangleMesh(vertices=vertices, elements=children, boundary_edges=boundary_edges), parent
+
+
+def transfer_state(
+    mesh: TriangleMesh,
+    refined: TriangleMesh,
+    parent: np.ndarray,
+    state,
+    reference: ReferenceTriangle | None = None,
+) -> np.ndarray:
+    """Restrict a nodal state from ``mesh`` to its refinement ``refined``.
+
+    Each child node takes the value of its parent's degree-four polynomial at
+    the same physical point, which is exact because a child lies inside its
+    parent. Elements that were not split copy their values (ADR 0014).
+    """
+    reference = reference or build_reference_triangle()
+    state = _check_state(mesh, reference, state)
+    parent = np.asarray(parent)
+    x, y = node_coordinates(refined, reference.r, reference.s)  # (Np, K_new)
+
+    corners = mesh.vertices[mesh.elements[parent]]  # (K_new, 3, 2)
+    origin = corners[:, 0]
+    jacobian = np.stack([corners[:, 1] - origin, corners[:, 2] - origin], axis=-1)  # (K_new, 2, 2)
+    offset = np.stack([x, y], axis=-1) - origin[None]  # (Np, K_new, 2)
+    local = np.linalg.solve(jacobian[None], offset[..., None])[..., 0]  # (Np, K_new, 2)
+    r, s = 2.0 * local[..., 0] - 1.0, 2.0 * local[..., 1] - 1.0
+
+    vandermonde = vandermonde_2d(reference.degree, r.ravel(), s.ravel())
+    interpolation = (vandermonde @ np.linalg.inv(reference.vandermonde)).reshape(r.shape + (-1,))
+    transferred = np.einsum("nkj,jkv->nkv", interpolation, state[:, parent])
+
+    unsplit = np.bincount(parent, minlength=mesh.num_elements)[parent] == 1
+    transferred[:, unsplit] = state[:, parent[unsplit]]
+    return transferred
+
+
+def refine_by_gradient(
+    mesh: TriangleMesh,
+    state,
+    *,
+    threshold: float,
+    min_edge_length: float = 0.0,
+) -> RefinementResult:
+    """Refine the elements with the largest density gradient (ADR 0014).
+
+    Args:
+        mesh: The mesh to refine.
+        state: Nodal conserved state, shape (Np, K, 4), density first.
+        threshold: Relative threshold in (0, 1]. An element is marked when its
+            gradient indicator is at least ``threshold`` times the largest
+            indicator of the mesh. There is no default (ADR 0014).
+        min_edge_length: Elements whose longest edge is at most this length
+            are never marked.
+
+    Returns:
+        The refined mesh with the transferred state. Marked elements become
+        four elements; neighbors are split as needed to keep the mesh
+        conforming, so more elements than the marked ones may be refined.
+    """
+    if not 0.0 < threshold <= 1.0:
+        raise ValueError("threshold must be in (0, 1].")
+    if not (np.isfinite(min_edge_length) and min_edge_length >= 0.0):
+        raise ValueError("min_edge_length must be finite and nonnegative.")
+    reference = build_reference_triangle()
+    state = _check_state(mesh, reference, state)
+
+    indicator = gradient_indicator(mesh, state, reference)
+    edge_length = element_geometry(mesh).edge_length
+    noise = ROUNDOFF_FACTOR * np.abs(state[..., 0]).max() / edge_length.min()
+    largest = indicator.max()
+    marked = np.zeros(mesh.num_elements, dtype=bool)
+    if largest > noise:
+        marked = (indicator >= threshold * largest) & (edge_length.max(axis=1) > min_edge_length)
+
+    refined, parent = refine_elements(mesh, marked)
+    return RefinementResult(
+        mesh=refined,
+        state=_read_only(transfer_state(mesh, refined, parent, state, reference)),
+        parent=_read_only(parent),
+        indicator=_read_only(indicator),
+        marked=_read_only(marked),
+    )

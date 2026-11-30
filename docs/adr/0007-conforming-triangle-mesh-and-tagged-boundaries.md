@@ -1,6 +1,6 @@
 # ADR 0007: Represent conforming triangle meshes with tagged boundaries
 
-- Status: Accepted; amended by [ADR 0012](0012-sheared-rectangle-mesh-and-far-field-boundaries.md)
+- Status: Accepted; amended by [ADR 0012](0012-sheared-rectangle-mesh-and-far-field-boundaries.md) and [ADR 0014](0014-gradient-based-red-green-refinement.md)
 - Date: 2026-10-30
 - Approval: User, 2026-10-30
 

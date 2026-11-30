@@ -81,6 +81,29 @@ plt.show()  # or ax.figure.savefig("density.png")
 Pass `ax=` to draw on existing axes, `show_mesh=True` to add the element edges,
 and `show_exact_shock=False` to hide the exact shock line.
 
+## Mesh refinement
+
+`refine_by_gradient` (ADR 0014) splits the elements with the largest density
+gradient into four triangles and transfers the solution to the new mesh.
+An element is marked when its largest nodal density gradient is at least
+`threshold` times the largest on the mesh; `threshold` has no default. To keep
+the mesh conforming, neighbors of split elements are bisected or split too, so
+more elements than the marked ones are refined. The boundary tags are kept, so
+the same boundary conditions apply to the refined mesh:
+
+```python
+from cfd_demo import EulerSolver, refine_by_gradient
+
+refined = refine_by_gradient(case.solver.mesh, result.state, threshold=0.3)
+solver = EulerSolver(refined.mesh, case.solver.boundary_conditions, case.solver.config)
+q = refined.state  # nodal state on the refined mesh, shape (Np, K_new, 4)
+```
+
+`refined.parent` gives the old element of every new element, and
+`min_edge_length=` stops elements that are already small from being refined.
+The transferred state is the exact parent polynomial, so integrals are
+conserved, but it is not positivity-limited.
+
 ## Layout
 
 | Path | Contents |
@@ -88,6 +111,7 @@ and `show_exact_shock=False` to hide the exact shock line.
 | `src/cfd_demo/reference_element.py` | Warp-and-blend nodes and the reference operators (ADR 0003) |
 | `src/cfd_demo/euler.py`, `fluxes.py`, `limiters.py` | Euler relations, interface fluxes, and limiter functions (ADR 0004) |
 | `src/cfd_demo/mesh.py`, `boundary.py` | Conforming triangle meshes, connectivity, and tagged boundaries (ADRs 0007, 0012) |
+| `src/cfd_demo/refinement.py` | Gradient-based red-green mesh refinement and solution transfer (ADR 0014) |
 | `src/cfd_demo/dg.py` | Collocated strong-form DG operator (ADR 0008) |
 | `src/cfd_demo/limiting.py` | Troubled-cell and positivity limiting (ADR 0010) |
 | `src/cfd_demo/time_integration.py`, `solver.py` | SSP-RK3 integration and the solver driver (ADR 0009) |
