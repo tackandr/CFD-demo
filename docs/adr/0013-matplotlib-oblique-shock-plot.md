@@ -1,6 +1,6 @@
 # ADR 0013: Plot the oblique shock case with an optional matplotlib function
 
-- Status: Accepted
+- Status: Accepted; extended by [ADR 0015](0015-matplotlib-mesh-plot.md)
 - Date: 2026-11-30
 - Approval: User, 2026-11-30 (optional `plot` extra plus the dev group)
 

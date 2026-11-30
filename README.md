@@ -81,6 +81,15 @@ plt.show()  # or ax.figure.savefig("density.png")
 Pass `ax=` to draw on existing axes, `show_mesh=True` to add the element edges,
 and `show_exact_shock=False` to hide the exact shock line.
 
+`plot_mesh` (ADR 0015) draws the element edges of any mesh, for example a
+refined one, and also takes `ax=`, `color=`, and `linewidth=`:
+
+```python
+from cfd_demo.plotting import plot_mesh
+
+plot_mesh(case.solver.mesh)
+```
+
 ## Mesh refinement
 
 `refine_by_gradient` (ADR 0014) splits the elements with the largest density
@@ -120,6 +129,6 @@ fewer times.
 | `src/cfd_demo/limiting.py` | Troubled-cell and positivity limiting (ADR 0010) |
 | `src/cfd_demo/time_integration.py`, `solver.py` | SSP-RK3 integration and the solver driver (ADR 0009) |
 | `src/cfd_demo/cases.py` | The Sod shock tube (ADR 0005) and oblique shock (ADR 0011) setups |
-| `src/cfd_demo/plotting.py` | The matplotlib oblique shock plot, an optional extra (ADR 0013) |
+| `src/cfd_demo/plotting.py` | The matplotlib mesh and oblique shock plots, an optional extra (ADRs 0013, 0015) |
 | `tests/unit/` | Unit tests of the components above |
 | `tests/verification/` | The ADR 0005 and ADR 0011 verification cases with independent exact solutions |

@@ -1,4 +1,4 @@
-"""Two-dimensional matplotlib plots of the oblique shock case (ADR 0013).
+"""Two-dimensional matplotlib plots of meshes and the oblique shock case (ADRs 0013 and 0015).
 
 This module requires matplotlib, which is an optional dependency
 (``uv sync --extra plot``); ``import cfd_demo`` does not import it.
@@ -21,6 +21,7 @@ except ImportError as error:
 
 from .cases import ObliqueShockCase
 from .euler import conserved_to_primitive
+from .mesh import TriangleMesh
 from .solver import EulerSolver
 
 _FIELDS = {
@@ -72,6 +73,30 @@ def _shock_segment(case: ObliqueShockCase) -> np.ndarray:
     height = np.max(vertices[:, 1] - exact.wall_slope * vertices[:, 0])
     x_end = min(vertices[:, 0].max(), height / (exact.shock_slope - exact.wall_slope))
     return np.array([[0.0, 0.0], [x_end, x_end * exact.shock_slope]])
+
+
+def plot_mesh(mesh: TriangleMesh, *, ax: Axes | None = None, color: str = "0.2", linewidth: float = 0.5) -> Axes:
+    """Plot the element edges of a triangle mesh (ADR 0015).
+
+    Args:
+        mesh: Any conforming mesh, for example from :func:`cfd_demo.rectangle_mesh`
+            or :func:`cfd_demo.refine_by_gradient`.
+        ax: Axes to draw on; a new figure is created with
+            ``matplotlib.pyplot.subplots`` if omitted.
+        color: Matplotlib color of the edges.
+        linewidth: Line width of the edges.
+
+    Returns:
+        The axes holding the plot. The caller shows or saves the figure.
+    """
+    if ax is None:
+        _, ax = plt.subplots()
+    ax.triplot(Triangulation(mesh.vertices[:, 0], mesh.vertices[:, 1], mesh.elements), color=color, linewidth=linewidth)
+    ax.set_aspect("equal")
+    ax.set_xlabel("x")
+    ax.set_ylabel("y")
+    ax.set_title(f"Mesh: {mesh.num_elements} elements")
+    return ax
 
 
 def plot_oblique_shock(
