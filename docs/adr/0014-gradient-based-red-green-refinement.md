@@ -3,6 +3,7 @@
 - Status: Accepted
 - Date: 2026-11-30
 - Approval: User, 2026-11-30 (red-green closure and relative-threshold marking, then the full decision with the implementation request)
+- Amendment: 2026-11-30, limiter compatibility (see Decision). Approval: User, 2026-11-30 ("Fix in refinement": promote the parent of any limiter-rejected element to red and repeat). The additional step of splitting neighbors, for children that splitting their parent cannot fix, extends that decision and awaits the user's confirmation.
 
 ## Context
 
@@ -19,6 +20,15 @@ not split would then have a hanging node, which ADR 0007 forbids. Decision
 drivers: stay conforming (ADR 0007), reuse the existing solver, boundary-tag,
 and nodal-operator machinery unchanged, keep the operation host-side and
 deterministic (ADR 0007), and conserve the solution integrals.
+
+ADR 0010's limiter also constrains the mesh. For every face of an element it
+needs the face midpoint to lie in the cone spanned by two neighbor-barycenter
+offsets with nonnegative coefficients, and `EulerSolver` refuses a mesh where
+some face has none. Conformity does not guarantee this: green elements next to
+differently sized neighbors can violate it. Plain closure on random markings was
+rejected in every case tried on 20 by 20 rectangle and sheared meshes, and
+gradient-driven markings of an oblique shock front left one to three rejected
+elements.
 
 ## Decision
 
@@ -59,6 +69,19 @@ deterministic (ADR 0007), and conserve the solution integrals.
   are replaced by their two halves with the same tag. All children are listed
   counterclockwise (ADR 0007); children of one parent are contiguous and
   parents keep their relative order, so the result is deterministic.
+- **Limiter compatibility:** After closure, find the new elements for which
+  ADR 0010 has no nonnegative coefficients (`rejected_elements` in
+  `cfd_demo.limiting`, which uses the same computation as the solver). Elements
+  whose parent is also rejected in the input mesh are ignored. Mark the parent
+  of every rejected element for red refinement and close again, and repeat. A
+  rejected element whose parent is already split into four cannot be improved
+  that way, because its children are similar to it, so the parents of its
+  neighbors are marked instead. Every round marks at least one more element, so
+  the loop terminates. If a rejected element remains with nothing left to mark,
+  `refine_elements` raises `ValueError` instead of returning a mesh the solver
+  would refuse. `refine_elements(..., limiter_compatible=False)` gives the plain
+  closure. The limiter itself is unchanged, so ADR 0010 and its verification
+  results stand.
 - **Solution transfer:** Each child node is mapped to the reference
   coordinates of its parent, and the child's nodal values are the parent's
   degree-four polynomial evaluated there (the orthonormal-basis Vandermonde
@@ -91,6 +114,9 @@ deterministic (ADR 0007), and conserve the solution integrals.
 - **Other indicators (\(h|\nabla\rho|\), pressure, modal decay):** Useful for
   smooth flow or when the density is flat, but add choices not needed for the
   shock and contact problems of ADRs 0005 and 0011.
+- **Relax the limiter instead (clip negative coefficients or fall back to the
+  element's own average on rejected faces):** Accepts every conforming mesh, but
+  changes ADR 0010 and its verified results, and was not selected.
 - **Track a refinement hierarchy to undo green triangles (Bank, Sherman, and
   Weiser):** Prevents quality loss under repeated adaptation, but requires
   parent and level data that `TriangleMesh` does not carry.
@@ -100,7 +126,16 @@ deterministic (ADR 0007), and conserve the solution integrals.
 - The refined mesh stays conforming and tagged, so `EulerSolver`, the
   boundary conditions, and the limiters work on it unchanged.
 - Closure adds elements beyond those marked: a single interior element marked
-  yields 4 children plus up to three green neighbors (two children each).
+  yields 4 children plus up to three green neighbors (two children each). The
+  limiter check adds a few more; random markings on 20 by 20 meshes grew by a
+  mean of 2 to 3 % and at most 7 %.
+- The result is accepted by `EulerSolver` unless refinement raises. Repeated
+  adaptation makes that more likely: on 16 by 16 rectangle and sheared meshes
+  with random markings, two successive refinements were accepted in every
+  trial, but a third often was not, because splitting a green triangle again
+  produces shapes for which the ADR 0010 cone condition cannot be met
+  by splitting more elements. The error says so. Avoiding it needs the
+  refinement hierarchy of the last alternative, or a change to the limiter.
 - Green triangles have different shapes from their parents. Repeated adaptation
   can refine a green triangle again; without the hierarchy it is split as a red
   element, so a green's shape is inherited rather than recovered. Large
@@ -117,7 +152,10 @@ deterministic (ADR 0007), and conserve the solution integrals.
   counts (4 per red, 2 per green); exact reproduction of a degree-four
   polynomial and conservation of its integral; only high-gradient elements are
   marked; the constant state gives a zero right-hand side on the refined mesh;
-  and a second refinement pass remains conforming.
+  a second refinement pass remains conforming; the refined meshes of random and
+  gradient-driven markings on rectangle and sheared meshes, in one and two
+  generations, are accepted by the limiter and build an `EulerSolver`, while
+  plain closure is not; and refinement that cannot be made acceptable raises.
 
 ## References
 

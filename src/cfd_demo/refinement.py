@@ -15,7 +15,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .mesh import NUM_FACES, TriangleMesh, element_geometry, node_coordinates
+from .limiting import rejected_elements
+from .mesh import NUM_FACES, TriangleMesh, build_connectivity, element_geometry, node_coordinates
 from .reference_element import ReferenceTriangle, build_reference_triangle, vandermonde_2d
 
 # Indicators at most this multiple of max|rho| / h_min are round-off (ADR 0014).
@@ -37,8 +38,8 @@ class RefinementResult:
         state: Transferred nodal state, shape (Np, K_new, 4).
         parent: Index of the old element containing each new element, (K_new,).
         indicator: Maximum nodal density-gradient magnitude per old element, (K,).
-        marked: Old elements marked by the indicator, (K,) bool. Closure may
-            split further elements.
+        marked: Old elements marked by the indicator, (K,) bool. Closure and
+            the limiter check may split further elements.
     """
 
     mesh: TriangleMesh
@@ -73,17 +74,9 @@ def gradient_indicator(mesh: TriangleMesh, state, reference: ReferenceTriangle |
     return np.hypot(rho_x, rho_y).max(axis=0)
 
 
-def refine_elements(mesh: TriangleMesh, marked) -> tuple[TriangleMesh, np.ndarray]:
-    """Split the ``marked`` elements into four and close the mesh (ADR 0014).
-
-    Returns the refined mesh and ``parent``, the old element index of each new
-    element. Children of one parent are contiguous, in the order of their
-    parents. Split boundary edges keep their tag.
-    """
-    marked = np.asarray(marked, dtype=bool)
+def _split_with_closure(mesh: TriangleMesh, marked: np.ndarray) -> tuple[TriangleMesh, np.ndarray]:
+    """Red-green closure of the ``marked`` elements, without the limiter check."""
     num_elements = mesh.num_elements
-    if marked.shape != (num_elements,):
-        raise ValueError(f"marked must have shape ({num_elements},).")
     elements = mesh.elements
     num_vertices = len(mesh.vertices)
 
@@ -158,6 +151,61 @@ def refine_elements(mesh: TriangleMesh, marked) -> tuple[TriangleMesh, np.ndarra
     return TriangleMesh(vertices=vertices, elements=children, boundary_edges=boundary_edges), parent
 
 
+def refine_elements(
+    mesh: TriangleMesh, marked, *, limiter_compatible: bool = True
+) -> tuple[TriangleMesh, np.ndarray]:
+    """Split the ``marked`` elements into four and close the mesh (ADR 0014).
+
+    Neighbors are split as needed to keep the mesh conforming. With
+    ``limiter_compatible`` (the default), the parent of every new element that
+    the ADR 0010 limiter would reject is also split into four, and the check
+    repeats, so that ``EulerSolver`` accepts the result. If that parent is
+    already split into four, the parents of the element's neighbors are split
+    instead. This needs a tagged mesh. Elements of ``mesh`` that the limiter
+    already rejects are not treated as failures.
+
+    Returns the refined mesh and ``parent``, the old element index of each new
+    element. Children of one parent are contiguous, in the order of their
+    parents. Split boundary edges keep their tag.
+    """
+    num_elements = mesh.num_elements
+    marked = np.array(marked, dtype=bool)
+    if marked.shape != (num_elements,):
+        raise ValueError(f"marked must have shape ({num_elements},).")
+    refined, parent = _split_with_closure(mesh, marked)
+    if not limiter_compatible:
+        return refined, parent
+
+    inherited = None
+    while True:
+        connectivity = build_connectivity(refined)
+        rejected = rejected_elements(connectivity, element_geometry(refined))
+        if rejected.any() and inherited is None:
+            inherited = rejected_elements(build_connectivity(mesh), element_geometry(mesh))
+        if inherited is not None:
+            rejected &= ~inherited[parent]
+        if not rejected.any():
+            return refined, parent
+        # A rejected element whose parent is already split into four cannot be
+        # helped by splitting that parent again; its differently sized
+        # neighbors are split instead.
+        is_red = np.bincount(parent, minlength=num_elements) == 4
+        neighbors = connectivity.neighbor_element[rejected & is_red[parent]].ravel()
+        candidates = np.unique(
+            np.concatenate([parent[rejected], parent[neighbors[neighbors >= 0]]])
+        )
+        candidates = candidates[~is_red[candidates]]
+        if candidates.size == 0:
+            raise ValueError(
+                f"{int(rejected.sum())} refined elements have no nonnegative Cockburn-Shu "
+                "neighbor coefficients (ADR 0010) and splitting more elements does not help. "
+                "Meshes that were already refined several times can reach this; "
+                "use a higher threshold, or refine fewer times."
+            )
+        marked[candidates] = True
+        refined, parent = _split_with_closure(mesh, marked)
+
+
 def transfer_state(
     mesh: TriangleMesh,
     refined: TriangleMesh,
@@ -213,7 +261,8 @@ def refine_by_gradient(
     Returns:
         The refined mesh with the transferred state. Marked elements become
         four elements; neighbors are split as needed to keep the mesh
-        conforming, so more elements than the marked ones may be refined.
+        conforming and acceptable to the ADR 0010 limiter, so more elements
+        than the marked ones may be refined. The mesh must be tagged.
     """
     if not 0.0 < threshold <= 1.0:
         raise ValueError("threshold must be in (0, 1].")

@@ -7,12 +7,15 @@ import pytest
 
 from cfd_demo.boundary import FixedState
 from cfd_demo.euler import primitive_to_conserved
+from cfd_demo import refinement
+from cfd_demo.limiting import rejected_elements
 from cfd_demo.mesh import (
     TriangleMesh,
     build_connectivity,
     element_geometry,
     node_coordinates,
     rectangle_mesh,
+    sheared_rectangle_mesh,
     signed_areas,
 )
 from cfd_demo.reference_element import build_reference_triangle
@@ -228,6 +231,86 @@ def test_refined_mesh_preserves_free_stream_and_conserves_the_solution(reference
     transferred = transfer_state(mesh, refined, parent, state, reference)
     np.testing.assert_allclose(new_solver.integrate(transferred), old_solver.integrate(state), rtol=1e-12)
     assert np.all(np.isfinite(new_solver.rhs(transferred)[0]))
+
+
+def rejected(mesh):
+    return rejected_elements(build_connectivity(mesh), element_geometry(mesh))
+
+
+def random_marks(mesh, rng, fraction):
+    return rng.random(mesh.num_elements) < fraction
+
+
+SHEAR = np.tan(np.radians(10.0))
+
+
+@pytest.mark.parametrize("slope", [0.0, SHEAR])
+def test_limiter_compatible_refinement_is_accepted_by_the_solver(slope):
+    # Plain red-green closure leaves green elements that ADR 0010 rejects.
+    mesh = sheared_rectangle_mesh(8, 8, slope=slope)
+    marked = random_marks(mesh, np.random.default_rng(0), 0.15)
+    plain, _ = refine_elements(mesh, marked, limiter_compatible=False)
+    assert rejected(plain).any()
+    with pytest.raises(ValueError, match="Cockburn-Shu"):
+        solver_for(plain)
+
+    refined, parent = refine_elements(mesh, marked)
+    assert not rejected(refined).any()
+    assert np.all(marked <= (np.bincount(parent, minlength=mesh.num_elements) == 4))
+    assert plain.num_elements < refined.num_elements <= 1.2 * plain.num_elements
+    assert signed_areas(refined).sum() == pytest.approx(signed_areas(mesh).sum())
+    solver_for(refined)
+
+
+def test_gradient_refinement_of_a_front_on_a_sheared_mesh_builds_a_solver(reference):
+    # The README example's failure: a front along the shear with plain closure.
+    mesh = sheared_rectangle_mesh(12, 12, slope=SHEAR)
+    state = nodal(
+        mesh,
+        reference,
+        lambda x, y: (1.0 + 0.5 * np.tanh((y - SHEAR * x - 0.4 - 0.2 * x) / 0.03), 0 * x, 0 * x, 2.0 + 0 * x),
+    )
+    result = refine_by_gradient(mesh, state, threshold=0.3)
+    plain, _ = refine_elements(mesh, result.marked, limiter_compatible=False)
+    assert rejected(plain).any()
+    assert not rejected(result.mesh).any()
+    solver_for(result.mesh)
+
+
+def test_a_second_refinement_splits_neighbors_of_children_that_cannot_be_fixed():
+    # Children of a split element are similar to it, so splitting the parent
+    # again does not help; its neighbors are split instead.
+    base = sheared_rectangle_mesh(8, 8, slope=SHEAR)
+    rng = np.random.default_rng(0)
+    mesh, _ = refine_elements(base, random_marks(base, rng, 0.15))
+    marked = random_marks(mesh, rng, 0.15)
+    assert rejected(refine_elements(mesh, marked, limiter_compatible=False)[0]).any()
+
+    refined, parent = refine_elements(mesh, marked)
+    assert not rejected(refined).any()
+    solver_for(refined)
+
+
+def test_failures_of_the_input_mesh_are_not_attributed_to_the_refinement():
+    mesh = rectangle_mesh(8, 8)
+    marked = random_marks(mesh, np.random.default_rng(0), 0.15)
+    plain, _ = refine_elements(mesh, marked, limiter_compatible=False)
+    assert rejected(plain).any()
+    same, parent = refine_elements(plain, np.zeros(plain.num_elements, dtype=bool))
+    assert same.num_elements == plain.num_elements
+    np.testing.assert_array_equal(parent, np.arange(plain.num_elements))
+
+
+def test_refinement_that_the_limiter_always_rejects_raises(monkeypatch):
+    mesh = rectangle_mesh(4, 4)
+    count = mesh.num_elements
+    monkeypatch.setattr(
+        refinement,
+        "rejected_elements",
+        lambda connectivity, geometry: np.full(len(geometry.centroid), len(geometry.centroid) != count),
+    )
+    with pytest.raises(ValueError, match="splitting more elements does not help"):
+        refine_elements(mesh, marked_elements(mesh, [5]))
 
 
 def test_refine_by_gradient_returns_read_only_results(reference):

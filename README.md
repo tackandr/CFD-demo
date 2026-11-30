@@ -87,9 +87,10 @@ and `show_exact_shock=False` to hide the exact shock line.
 gradient into four triangles and transfers the solution to the new mesh.
 An element is marked when its largest nodal density gradient is at least
 `threshold` times the largest on the mesh; `threshold` has no default. To keep
-the mesh conforming, neighbors of split elements are bisected or split too, so
-more elements than the marked ones are refined. The boundary tags are kept, so
-the same boundary conditions apply to the refined mesh:
+the mesh conforming, neighbors of split elements are bisected or split too, and
+elements are split further where the ADR 0010 limiter would otherwise reject
+the mesh, so more elements than the marked ones are refined. The boundary tags
+are kept, so the same boundary conditions apply to the refined mesh:
 
 ```python
 from cfd_demo import EulerSolver, refine_by_gradient
@@ -102,7 +103,10 @@ q = refined.state  # nodal state on the refined mesh, shape (Np, K_new, 4)
 `refined.parent` gives the old element of every new element, and
 `min_edge_length=` stops elements that are already small from being refined.
 The transferred state is the exact parent polynomial, so integrals are
-conserved, but it is not positivity-limited.
+conserved, but it is not positivity-limited. After several rounds of
+refinement of the same region, `refine_by_gradient` can raise a `ValueError`
+because the limiter would reject the mesh; use a higher `threshold` or refine
+fewer times.
 
 ## Layout
 
