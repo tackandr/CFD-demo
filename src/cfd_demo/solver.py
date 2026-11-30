@@ -103,7 +103,9 @@ class EulerSolver:
         self.reference = build_reference_triangle(DEGREE)
         self.connectivity = build_connectivity(mesh)
         self.geometry = element_geometry(mesh)
-        kind, state = resolve_boundary_conditions(self.connectivity, self.boundary_conditions)
+        x, y = node_coordinates(mesh, self.reference.r, self.reference.s)
+        face_x, face_y = (np.transpose(c[self.reference.face_nodes], (2, 0, 1)) for c in (x, y))
+        kind, state = resolve_boundary_conditions(self.connectivity, self.boundary_conditions, face_x, face_y)
         self.operators = build_dg_operators(
             mesh, self.connectivity, self.geometry, self.reference, kind, state
         )

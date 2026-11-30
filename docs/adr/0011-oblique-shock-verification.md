@@ -1,8 +1,8 @@
 # ADR 0011: Verify the solver with a steady oblique shock on an inclined wall
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-11-02
-- Approval: Pending
+- Approval: User, 2026-11-29
 
 ## Context
 
@@ -39,37 +39,57 @@ Use the following dimensionless, steady verification case.
   piecewise constant on either side of this line.
 - **Domain:** Region \(0\le x\le L\), \(x\tan\theta\le y\le x\tan\theta+H\),
   with the wall on the lower boundary \(y=x\tan\theta\) and the corner at the
-  origin. Geometry and tags are defined by ADR 0012.
+  origin, and \(L=H=1\). The steady solution has no length scale, so only the
+  resolution relative to the domain matters. Geometry and tags are defined by
+  ADR 0012.
+- **Mesh:** The ADR 0012 sheared rectangle generator with \(n\times n\)
+  cells, each split into two triangles. The baseline uses \(n=32\) (2048
+  triangles), and the refinement comparison uses \(n=16\). Measured on the
+  two-core development machine, \(n=32\) costs about 60 s of wall time per
+  unit of simulated time and \(n=64\) about nine times more, which is too
+  slow for the default test suite.
 - **Boundary conditions:**
   - Left (\(x=0\), supersonic inflow): `FixedState` with the upstream state.
   - Bottom (wall): `SlipWall`, using the inclined face normal.
   - Top and right (far field): exact-solution exterior states from ADR 0012.
-- **Initial condition:** Upstream state everywhere. The solution is run to a
-  final time \(T\) at which the interior is steady to the acceptance
-  tolerance. Choose \(T\) and the domain size \(L,H\) from a pilot run and
-  record them in the test.
+- **Initial condition:** Upstream state everywhere. Run to a final time
+  \(T\), chosen from a pilot run and recorded in the case setup, at which
+  the interior is steady to the check 7 tolerance.
 - **Baseline numerics:** Rusanov interface flux with `minmod`, as in ADR 0005.
   Other fluxes and limiters are comparison options only.
-- **Acceptance checks**, to be confirmed after a pilot run:
+- **Acceptance checks.** The thresholds are proposed and must be confirmed
+  against a pilot run:
   1. Density and pressure remain finite and strictly positive at all solution
-     nodes.
-  2. Domain-averaged \(L^1\) error of density relative to the exact solution
-     is at most 0.03.
-  3. Shock angle, from the density jump along a column cut at \(x\) in
-     the mid-domain, differs from \(\beta\) by at most 1°.
-  4. Post-shock density, pressure, and velocity components agree with the
-     exact state within the same \(L^1\) and pointwise targets as check 2,
-     measured over the post-shock region only.
+     nodes and in every limited Runge–Kutta stage.
+  2. The domain-averaged \(L^1\) density error relative to the exact solution
+     is at most 0.03 at \(n=32\). Integrate as in ADR 0005, splitting elements
+     along the exact shock line.
+  3. Shock angle: on vertical lines \(x=x_k\) evenly spaced in
+     \([0.3,0.9]\), scan downward from the top boundary and record the first
+     \(y\) where the numerical density reaches \((\rho_1+\rho_2)/2\). A
+     least-squares line through these points has an angle within 1° of
+     \(\beta\).
+  4. Post-shock state: over the core of the post-shock region (between the
+     wall and the shock, at least 0.1 from the exact shock line, with
+     \(0.2\le x\le0.9\)), the mean density and pressure are within 1% of the
+     exact values, and the mean flow direction is within 0.5° of \(\theta\).
   5. Conservation of mass, both momenta, and energy, measured as the net
      change in the domain integral plus the time-integrated boundary fluxes
      including wall pressure, at most \(10^{-8}\) per component.
-  6. Refinement: \(100\times10\) and \(200\times20\) (per ADR 0012's mesh
-     generator) give a lower \(L^1\) density error on the fine grid.
+  6. Refinement: the \(L^1\) density error at \(n=32\) is lower than at
+     \(n=16\).
+  7. Steadiness: the domain-averaged \(L^1\) density change between
+     \(t=0.8T\) and \(T\) is at most 0.003, one tenth of the check 2 target.
+
+  Report the \(L^1\) errors of density, pressure, and both velocity
+  components, the measured shock angle, and the post-shock core means.
 - **Test plan:** Add a `verification`-marked test with the baseline
-  \((M_1,\theta)=(2.0,\,10^\circ)\) and at least one second \((M_1,\theta)\)
-  pair. Add unit tests for the exact relation (round-trip \(\theta\to\beta\to
-  \theta\), limits \(\theta\to0\) and \(\theta\to\theta_{\max}\)) and for input
-  validation.
+  \((M_1,\theta)=(2.0,\,10^\circ)\) at \(n=16\) and \(n=32\), and the stronger
+  shock \((3.0,\,20^\circ)\) at \(n=32\). Both pairs must pass checks 1–5 and
+  7. Check 6 applies to the baseline. Implement the exact reference
+  independently in test code (ADR 0006). Add unit tests for the exact relation
+  (round-trip \(\theta\to\beta\to\theta\), small-\(\theta\) limit
+  \(\beta\to\arcsin(1/M_1)\), \(\theta_{\max}\)) and for input validation.
 
 ## Alternatives considered
 
@@ -85,6 +105,10 @@ Use the following dimensionless, steady verification case.
   reference solution.
 - **Steady-state solver without time stepping:** Not part of the accepted
   architecture (ADR 0009 uses SSP-RK3).
+- **Initialize with the exact solution:** Reaches a steady state sooner, but
+  the shock is then imposed rather than formed by the wall.
+- **Finer baseline mesh (\(n=64\)):** Sharper shock, but about nine times
+  the cost of \(n=32\), adding many minutes to every full test run.
 
 ## Consequences
 

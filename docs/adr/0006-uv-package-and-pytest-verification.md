@@ -1,6 +1,6 @@
 # ADR 0006: Use a uv-managed Python package and pytest verification
 
-- Status: Accepted
+- Status: Accepted; amended by [ADR 0013](0013-matplotlib-oblique-shock-plot.md)
 - Date: 2026-10-30
 - Approval: User, 2026-10-30
 

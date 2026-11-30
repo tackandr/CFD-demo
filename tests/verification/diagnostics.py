@@ -1,4 +1,4 @@
-"""Verification diagnostics for the ADR 0005 acceptance checks.
+"""Verification diagnostics for the ADR 0005 and ADR 0011 acceptance checks.
 
 Test-side NumPy code (ADR 0006): it reads the solver's mesh, nodes, and
 solution, but implements its own polynomial evaluation and quadrature instead
@@ -6,8 +6,9 @@ of reusing solver kernels.
 
 The domain-averaged L1 error is the integral over the rectangle of the
 absolute pointwise difference, divided by the domain area. Integration splits
-every element at the exact wave positions, so the discontinuities of the
-reference solution always fall on sub-element boundaries.
+every element along the exact discontinuities (vertical lines for Sod, the
+shock line for the oblique shock), so the discontinuities of the reference
+solution always fall on sub-element boundaries.
 """
 
 from __future__ import annotations
@@ -51,17 +52,18 @@ def collapsed_gauss_rule(points: int = QUADRATURE_POINTS) -> tuple[np.ndarray, n
     wa, wb = np.meshgrid(weights, weights, indexing="ij")
     r = 0.5 * (1.0 + a) * (1.0 - b) - 1.0
     s = b
-    jacobian = 0.25 * (1.0 - b)
+    jacobian = 0.5 * (1.0 - b)
     area_weights = (wa * wb * jacobian).ravel() / 2.0
     r, s = r.ravel(), s.ravel()
     barycentric = np.stack([-(r + s) / 2.0, (1.0 + r) / 2.0, (1.0 + s) / 2.0], axis=-1)
     return barycentric, area_weights
 
 
-def clip_polygon(polygon: np.ndarray, bound: float, keep_below: bool) -> np.ndarray:
-    """Clip a convex polygon by a vertical half-plane (Sutherland-Hodgman)."""
+def clip_polygon(polygon: np.ndarray, line: np.ndarray, keep_below: bool) -> np.ndarray:
+    """Clip a convex polygon by the half-plane ``a x + b y <= c`` (or ``>= c``
+    if not ``keep_below``) for ``line = (a, b, c)`` (Sutherland-Hodgman)."""
     sign = 1.0 if keep_below else -1.0
-    distance = sign * (bound - polygon[:, 0])
+    distance = sign * (line[2] - polygon @ line[:2])
     inside = distance >= 0.0
     if inside.all():
         return polygon
@@ -72,46 +74,46 @@ def clip_polygon(polygon: np.ndarray, bound: float, keep_below: bool) -> np.ndar
         following = (index + 1) % len(polygon)
         if inside[index]:
             result.append(point)
-        if inside[index] != inside[following]:
+        # Only edges that strictly cross the line are cut, so that vertices
+        # lying on it (such as the corner on the oblique shock) are not repeated.
+        if distance[index] * distance[following] < 0.0:
             fraction = distance[index] / (distance[index] - distance[following])
             result.append(point + fraction * (polygon[following] - point))
     return np.array(result)
 
 
-def split_elements(
-    vertices: np.ndarray, breakpoints: np.ndarray
-) -> tuple[np.ndarray, np.ndarray]:
-    """Split triangles at vertical lines and fan-triangulate the pieces.
+def split_elements(vertices: np.ndarray, lines: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Split triangles along straight lines and fan-triangulate the pieces.
 
     Args:
         vertices: Element corner coordinates, shape (K, 3, 2).
-        breakpoints: Sorted x coordinates of the reference discontinuities.
+        lines: Discontinuity lines ``a x + b y = c`` as rows ``(a, b, c)`` with
+            ``(a, b)`` a unit vector, shape (L, 3).
 
     Returns:
         ``(sub_triangles, parent)``: corner coordinates of shape (M, 3, 2) and
         the parent element index of each sub-triangle, shape (M,).
     """
-    x_min = vertices[..., 0].min(axis=1)
-    x_max = vertices[..., 0].max(axis=1)
-    scale = np.maximum(x_max - x_min, SPLIT_TOLERANCE)
-    interior = (breakpoints[None, :] > x_min[:, None] + SPLIT_TOLERANCE * scale[:, None]) & (
-        breakpoints[None, :] < x_max[:, None] - SPLIT_TOLERANCE * scale[:, None]
-    )
+    lines = np.asarray(lines, dtype=np.float64).reshape(-1, 3)
+    scale = np.maximum(np.ptp(vertices, axis=1).max(axis=-1), SPLIT_TOLERANCE)  # (K,)
+    distance = lines[None, None, :, 2] - np.einsum("kvd,ld->kvl", vertices, lines[:, :2])  # (K, 3, L)
+    tolerance = SPLIT_TOLERANCE * scale[:, None]
+    interior = (distance.min(axis=1) < -tolerance) & (distance.max(axis=1) > tolerance)  # (K, L)
     needs_split = np.flatnonzero(interior.any(axis=1))
+    whole = np.setdiff1d(np.arange(len(vertices)), needs_split)
 
-    sub_triangles = [vertices[np.setdiff1d(np.arange(len(vertices)), needs_split)]]
-    parent = [np.setdiff1d(np.arange(len(vertices)), needs_split)]
+    sub_triangles = [vertices[whole]]
+    parent = [whole]
     for element in needs_split:
-        cuts = breakpoints[interior[element]]
-        edges = np.concatenate(([-np.inf], cuts, [np.inf]))
-        for low, high in zip(edges[:-1], edges[1:]):
-            piece = vertices[element]
-            if np.isfinite(low):
-                piece = clip_polygon(piece, low, keep_below=False)
-            if len(piece) and np.isfinite(high):
-                piece = clip_polygon(piece, high, keep_below=True)
-            if len(piece) < 3:
-                continue
+        pieces = [vertices[element]]
+        for line in lines[interior[element]]:
+            pieces = [
+                clipped
+                for piece in pieces
+                for clipped in (clip_polygon(piece, line, True), clip_polygon(piece, line, False))
+                if len(clipped) >= 3
+            ]
+        for piece in pieces:
             fan = np.stack(
                 [np.broadcast_to(piece[0], (len(piece) - 2, 2)), piece[1:-1], piece[2:]], axis=1
             )
@@ -143,12 +145,15 @@ class QuadraturePoints:
 
 
 def build_quadrature(
-    mesh, breakpoints=(), points: int = QUADRATURE_POINTS
+    mesh, breakpoints=(), points: int = QUADRATURE_POINTS, lines=()
 ) -> QuadraturePoints:
-    """Quadrature over the whole mesh, split at the given x coordinates."""
+    """Quadrature over the whole mesh, split at the given x coordinates and
+    along the given lines ``(a, b, c)`` with ``a x + b y = c``."""
     corners = mesh.vertices[mesh.elements]
     breakpoints = np.sort(np.asarray(breakpoints, dtype=np.float64).reshape(-1))
-    sub_triangles, parent = split_elements(corners, breakpoints)
+    vertical = np.stack([np.ones_like(breakpoints), np.zeros_like(breakpoints), breakpoints], axis=-1)
+    cuts = np.concatenate([vertical, np.asarray(lines, dtype=np.float64).reshape(-1, 3)])
+    sub_triangles, parent = split_elements(corners, cuts)
 
     barycentric, weights = collapsed_gauss_rule(points)
     physical = np.einsum("qv,mvd->mqd", barycentric, sub_triangles)
@@ -243,3 +248,31 @@ def shock_location(
     drop = column_averages[:-1] - column_averages[1:]
     candidates = np.where(inside, drop, -np.inf)
     return float(face_x[int(np.argmax(candidates))])
+
+
+def sample_vertical_line(
+    coefficients: np.ndarray, mesh, x0: float, y: np.ndarray, degree: int
+) -> np.ndarray:
+    """Evaluate the nodal solution at the points ``(x0, y)``, shape (len(y), nvars).
+
+    Each point is evaluated in the first element containing it; on shared
+    faces either trace may be used.
+    """
+    corners = mesh.vertices[mesh.elements]
+    x_min, x_max = corners[..., 0].min(axis=1), corners[..., 0].max(axis=1)
+    candidates = np.flatnonzero((x_min <= x0) & (x0 <= x_max))
+    origin = corners[candidates, 0]
+    basis = np.stack([corners[candidates, 1] - origin, corners[candidates, 2] - origin], axis=-1)
+    points = np.stack([np.full_like(y, x0), y], axis=-1)
+    offsets = points[:, None, :] - origin[None]  # (P, C, 2)
+    local = np.linalg.solve(basis[None], offsets[..., None])[..., 0]  # (P, C, 2)
+    barycentric = np.concatenate([1.0 - local.sum(axis=-1, keepdims=True), local], axis=-1)
+    inside = np.all(barycentric >= -1e-10, axis=-1)
+    if not inside.any(axis=1).all():
+        raise ValueError("Some sample points are outside the mesh.")
+    first = inside.argmax(axis=1)
+    element = candidates[first]
+    reference = 2.0 * local[np.arange(len(y)), first] - 1.0
+    powers = monomial_powers(degree)
+    values = reference[:, None, 0] ** powers[None, :, 0] * reference[:, None, 1] ** powers[None, :, 1]
+    return np.einsum("pb,bpc->pc", values, coefficients[:, element, :])

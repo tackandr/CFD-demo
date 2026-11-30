@@ -1,4 +1,4 @@
-"""Boundary conditions applied through the numerical flux (ADR 0007).
+"""Boundary conditions applied through the numerical flux (ADRs 0007, 0012).
 
 A boundary condition only supplies the exterior state of the selected
 interface flux; it never modifies interior values.
@@ -6,12 +6,14 @@ interface flux; it never modifies interior values.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
 
 SLIP_WALL = 1
 FIXED_STATE = 2
+EXACT_STATE = 3
 
 
 @dataclass(frozen=True)
@@ -43,4 +45,33 @@ class FixedState:
         return cls((rho, rho * u, rho * v, energy))
 
 
-BoundaryCondition = SlipWall | FixedState
+@dataclass(frozen=True)
+class ExactState:
+    """Exterior states from a known exact solution (ADR 0012).
+
+    ``state_at(x, y)`` maps coordinate arrays of equal shape to conserved
+    states ``(rho, rho*u, rho*v, E)`` of shape ``x.shape + (4,)``. It is
+    evaluated once at every boundary face node when the solver is built. This
+    condition is intended for verification cases with an analytic solution.
+    """
+
+    state_at: Callable[[np.ndarray, np.ndarray], np.ndarray]
+    kind: int = EXACT_STATE
+
+    def __post_init__(self) -> None:
+        if not callable(self.state_at):
+            raise TypeError("ExactState needs a callable state_at(x, y).")
+
+    def evaluate(self, x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        """Conserved exterior states at the points ``(x, y)``."""
+        x = np.asarray(x, dtype=np.float64)
+        y = np.asarray(y, dtype=np.float64)
+        values = np.asarray(self.state_at(x, y), dtype=np.float64)
+        if values.shape != x.shape + (4,):
+            raise ValueError(f"ExactState function returned shape {values.shape}, expected {x.shape + (4,)}.")
+        if not np.all(np.isfinite(values)):
+            raise ValueError("ExactState function returned non-finite states.")
+        return values
+
+
+BoundaryCondition = SlipWall | FixedState | ExactState

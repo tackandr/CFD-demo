@@ -22,11 +22,12 @@
 
 - The project uses `uv` (ADR 0006). Install the environment with `uv sync`.
 - Run `uv run pytest` before reporting a change as complete. This runs the unit
-  tests and the ADR 0005 Sod shock tube verification case, and takes roughly
-  seven minutes.
+  tests, the ADR 0005 Sod shock tube, and the ADR 0011 oblique shock
+  verification cases, and takes roughly fourteen minutes.
 - While iterating, `uv run pytest -m "not verification"` runs the unit tests
   alone in about half a minute.
-- The verification run prints a report of the measured errors, wave positions
-  and conservation defects in the terminal summary. Check it against the
-  acceptance criteria of ADR 0005 when changing the discretization.
+- The verification run prints a report of the measured errors, wave and shock
+  positions, and conservation defects in the terminal summary. Check it against
+  the acceptance criteria of ADRs 0005 and 0011 when changing the
+  discretization.
 - Add tests for new behavior and reference the ADR the behavior comes from.

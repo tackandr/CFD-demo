@@ -1,4 +1,5 @@
-"""Troubled-cell slope limiting and nodal positivity limiting (ADR 0010).
+"""Troubled-cell slope limiting and nodal positivity limiting (ADR 0010,
+amended by ADR 0012 for exact-state ghost cells).
 
 Applied after every Runge-Kutta stage. Both steps preserve cell averages.
 """
@@ -12,8 +13,8 @@ import jax.numpy as jnp
 import numpy as np
 from jax import lax
 
-from .boundary import FIXED_STATE, SLIP_WALL
-from .dg import mirror_state
+from .boundary import EXACT_STATE, SLIP_WALL
+from .dg import is_prescribed, mirror_state
 from .euler import pressure
 from .limiters import LimiterFunction
 from .mesh import ElementGeometry, MeshConnectivity
@@ -39,10 +40,10 @@ class LimiterOperators(NamedTuple):
     p1_midpoint: jax.Array  # (3, Np): P1-projection values at face midpoints
     linear_basis: jax.Array  # (Np, 3): linear midpoint basis at the nodes
     neighbor: jax.Array  # (3, K): neighbor element, or the element itself on boundaries
-    neighbor_kind: jax.Array  # (3, K): 0 interior, SLIP_WALL, or FIXED_STATE
+    neighbor_kind: jax.Array  # (3, K): 0 interior, SLIP_WALL, FIXED_STATE, or EXACT_STATE
     normal_x: jax.Array  # (3, K)
     normal_y: jax.Array  # (3, K)
-    fixed_state: jax.Array  # (3, K, 4)
+    prescribed_state: jax.Array  # (3, K, 4): ghost averages of fixed- and exact-state faces
     alpha: jax.Array  # (3, K)
     beta: jax.Array  # (3, K)
     partner_face: jax.Array  # (3, K): face j paired with face i
@@ -94,6 +95,18 @@ def neighbor_coefficients(
     return alpha, beta, partner
 
 
+def ghost_averages(boundary_kind: np.ndarray, boundary_state: np.ndarray, face_weights: np.ndarray) -> np.ndarray:
+    """Ghost-cell averages of prescribed boundary faces, shape (K, 3, 4).
+
+    ``boundary_state`` holds per-face-node exterior states (K, 3, Nfp, 4). A
+    fixed-state face uses its constant state; an exact-state face uses the
+    average of its node states with the face quadrature weights (ADR 0012).
+    """
+    weights = face_weights / face_weights.sum(axis=1, keepdims=True)  # (3, Nfp)
+    face_average = np.einsum("fj,kfjc->kfc", weights, boundary_state)
+    return np.where((boundary_kind == EXACT_STATE)[..., None], face_average, boundary_state[:, :, 0])
+
+
 def build_limiter_operators(
     connectivity: MeshConnectivity,
     geometry: ElementGeometry,
@@ -114,7 +127,9 @@ def build_limiter_operators(
         neighbor_kind=jnp.asarray(boundary_kind.T),
         normal_x=jnp.asarray(geometry.normal[..., 0].T),
         normal_y=jnp.asarray(geometry.normal[..., 1].T),
-        fixed_state=jnp.asarray(np.moveaxis(boundary_state, 1, 0)),
+        prescribed_state=jnp.asarray(
+            np.moveaxis(ghost_averages(boundary_kind, boundary_state, reference.face_weights), 1, 0)
+        ),
         alpha=jnp.asarray(alpha.T),
         beta=jnp.asarray(beta.T),
         partner_face=jnp.asarray(partner.T),
@@ -130,7 +145,7 @@ def neighbor_averages(averages, operators: LimiterOperators):
     interior = averages[operators.neighbor]
     wall = mirror_state(averages[None], operators.normal_x, operators.normal_y)
     kind = operators.neighbor_kind[..., None]
-    return jnp.where(kind == SLIP_WALL, wall, jnp.where(kind == FIXED_STATE, operators.fixed_state, interior))
+    return jnp.where(kind == SLIP_WALL, wall, jnp.where(is_prescribed(kind), operators.prescribed_state, interior))
 
 
 def troubled_cell_limit(q, averages, operators: LimiterOperators, phi: LimiterFunction):

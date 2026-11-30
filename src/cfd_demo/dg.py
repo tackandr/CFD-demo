@@ -20,7 +20,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax import lax
 
-from .boundary import FIXED_STATE, SLIP_WALL, BoundaryCondition
+from .boundary import EXACT_STATE, FIXED_STATE, SLIP_WALL, BoundaryCondition
 from .euler import cartesian_fluxes
 from .fluxes import InterfaceFlux
 from .mesh import MeshConnectivity, ElementGeometry, TriangleMesh, node_coordinates, pair_face_nodes
@@ -42,17 +42,30 @@ class DGOperators(NamedTuple):
     normal_y: jax.Array  # (3 Nfp, K)
     face_scale: jax.Array  # (3 Nfp, K): sJ / J
     exterior_index: jax.Array  # (3 Nfp, K): flat node-major index node * K + element
-    boundary_kind: jax.Array  # (3 Nfp, K): 0 interior, SLIP_WALL, or FIXED_STATE
-    boundary_state: jax.Array  # (3 Nfp, K, 4): prescribed exterior states
+    boundary_kind: jax.Array  # (3 Nfp, K): 0 interior, SLIP_WALL, FIXED_STATE, or EXACT_STATE
+    boundary_state: jax.Array  # (3 Nfp, K, 4): prescribed exterior states per face node
     boundary_weight: jax.Array  # (3 Nfp, K): edge quadrature weight * sJ on boundary faces
     cell_weights: jax.Array  # (Np,): reference integration weights
     jacobian: jax.Array  # (K,)
 
 
+def is_prescribed(kind):
+    """Boundary kinds whose exterior state is a stored array (ADR 0012)."""
+    return (kind == FIXED_STATE) | (kind == EXACT_STATE)
+
+
 def resolve_boundary_conditions(
-    connectivity: MeshConnectivity, boundary_conditions: Mapping[str, BoundaryCondition]
+    connectivity: MeshConnectivity,
+    boundary_conditions: Mapping[str, BoundaryCondition],
+    face_x: np.ndarray,
+    face_y: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Per-face boundary kinds (K, 3) and fixed exterior states (K, 3, 4)."""
+    """Per-face boundary kinds and per-face-node prescribed exterior states.
+
+    ``face_x`` and ``face_y`` are the physical face-node coordinates, shape
+    (K, 3, Nfp). Returns kinds of shape (K, 3) and states of shape
+    (K, 3, Nfp, 4); the states are zero on interior and slip-wall faces.
+    """
     tags = set(connectivity.boundary_tags)
     missing = sorted(tags - set(boundary_conditions))
     if missing:
@@ -60,14 +73,18 @@ def resolve_boundary_conditions(
     unknown = sorted(set(boundary_conditions) - tags)
     if unknown:
         raise ValueError(f"Boundary conditions for tags that are not in the mesh: {unknown}.")
+    if face_x.shape != face_y.shape or face_x.shape[:2] != connectivity.face_tag.shape:
+        raise ValueError("Face-node coordinates must have shape (K, 3, Nfp).")
     kind = np.zeros(connectivity.face_tag.shape, dtype=np.int32)
-    state = np.zeros(connectivity.face_tag.shape + (4,))
+    state = np.zeros(face_x.shape + (4,))
     for tag_index, tag in enumerate(connectivity.boundary_tags):
         condition = boundary_conditions[tag]
         mask = connectivity.face_tag == tag_index
         kind[mask] = condition.kind
         if condition.kind == FIXED_STATE:
             state[mask] = condition.state
+        elif condition.kind == EXACT_STATE:
+            state[mask] = condition.evaluate(face_x[mask], face_y[mask])
         elif condition.kind != SLIP_WALL:
             raise ValueError(f"Unsupported boundary condition for tag {tag!r}: {condition!r}.")
     return kind, state
@@ -109,7 +126,9 @@ def build_dg_operators(
         face_scale=jnp.asarray(per_face_node(face_scale)),
         exterior_index=jnp.asarray(exterior_index.reshape(3 * num_face_nodes, num_elements)),
         boundary_kind=jnp.asarray(per_face_node(boundary_kind)),
-        boundary_state=jnp.asarray(per_face_node(boundary_state)),
+        boundary_state=jnp.asarray(
+            np.transpose(boundary_state, (1, 2, 0, 3)).reshape(3 * num_face_nodes, num_elements, -1)
+        ),
         boundary_weight=jnp.asarray(np.where(is_boundary, edge_weight, 0.0)),
         cell_weights=jnp.asarray(reference.cell_weights),
         jacobian=jnp.asarray(geometry.jacobian),
@@ -133,7 +152,7 @@ def exterior_states(q_minus, q_neighbor, operators: DGOperators):
     return jnp.where(
         kind == SLIP_WALL,
         wall,
-        jnp.where(kind == FIXED_STATE, operators.boundary_state, q_neighbor),
+        jnp.where(is_prescribed(kind), operators.boundary_state, q_neighbor),
     )
 
 

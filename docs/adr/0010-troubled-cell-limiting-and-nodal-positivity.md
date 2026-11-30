@@ -1,6 +1,6 @@
 # ADR 0010: Limit troubled cells and enforce nodal positivity
 
-- Status: Accepted
+- Status: Accepted; amended by [ADR 0012](0012-sheared-rectangle-mesh-and-far-field-boundaries.md)
 - Date: 2026-10-30
 - Approval: User, 2026-10-30
 

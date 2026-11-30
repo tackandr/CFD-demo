@@ -1,11 +1,12 @@
-"""Unit tests for the mesh, connectivity and geometry (ADR 0007)."""
+"""Unit tests for the mesh, connectivity and geometry (ADR 0007), and the
+sheared mesh and exact-state boundaries (ADR 0012)."""
 
 from __future__ import annotations
 
 import numpy as np
 import pytest
 
-from cfd_demo.boundary import FIXED_STATE, SLIP_WALL, FixedState, SlipWall
+from cfd_demo.boundary import EXACT_STATE, FIXED_STATE, SLIP_WALL, ExactState, FixedState, SlipWall
 from cfd_demo.dg import resolve_boundary_conditions
 from cfd_demo.mesh import (
     TriangleMesh,
@@ -14,6 +15,7 @@ from cfd_demo.mesh import (
     node_coordinates,
     pair_face_nodes,
     rectangle_mesh,
+    sheared_rectangle_mesh,
     signed_areas,
 )
 from cfd_demo.reference_element import build_reference_triangle
@@ -219,9 +221,16 @@ def test_pair_face_nodes_rejects_a_distorted_mesh(reference):
         pair_face_nodes(mesh, connectivity, moved, y, reference.face_nodes)
 
 
-def test_resolve_boundary_conditions():
+def face_node_coordinates(mesh, reference):
+    """Face-node coordinates, each of shape (K, 3, Nfp)."""
+    x, y = node_coordinates(mesh, reference.r, reference.s)
+    return tuple(np.transpose(c[reference.face_nodes], (2, 0, 1)) for c in (x, y))
+
+
+def test_resolve_boundary_conditions(reference):
     mesh = rectangle_mesh(2, 2)
     connectivity = build_connectivity(mesh)
+    face_x, face_y = face_node_coordinates(mesh, reference)
     state = (1.0, 0.0, 0.0, 2.5)
     conditions = {
         "left": FixedState(state),
@@ -229,10 +238,10 @@ def test_resolve_boundary_conditions():
         "bottom": SlipWall(),
         "top": SlipWall(),
     }
-    kind, values = resolve_boundary_conditions(connectivity, conditions)
+    kind, values = resolve_boundary_conditions(connectivity, conditions, face_x, face_y)
     tags = connectivity.boundary_tags
     assert kind.shape == connectivity.face_tag.shape
-    assert values.shape == connectivity.face_tag.shape + (4,)
+    assert values.shape == connectivity.face_tag.shape + (reference.num_face_nodes, 4)
     assert np.all(kind[connectivity.face_tag < 0] == 0)
     left = connectivity.face_tag == tags.index("left")
     bottom = connectivity.face_tag == tags.index("bottom")
@@ -242,8 +251,102 @@ def test_resolve_boundary_conditions():
     assert np.allclose(values[bottom], 0.0)
 
     with pytest.raises(ValueError, match="top"):
-        resolve_boundary_conditions(connectivity, {k: v for k, v in conditions.items() if k != "top"})
+        resolve_boundary_conditions(
+            connectivity, {k: v for k, v in conditions.items() if k != "top"}, face_x, face_y
+        )
     with pytest.raises(ValueError, match="outlet"):
-        resolve_boundary_conditions(connectivity, {**conditions, "outlet": SlipWall()})
+        resolve_boundary_conditions(connectivity, {**conditions, "outlet": SlipWall()}, face_x, face_y)
     with pytest.raises(ValueError, match="four finite conserved values"):
         FixedState((1.0, 0.0, 0.0))
+
+
+def _linear_state(x, y):
+    """A smooth, varying exact state for boundary tests."""
+    return np.stack(np.broadcast_arrays(1.0 + x + 0.5 * y, 0.5 * y, -0.25 * x, 3.0 + x * y), axis=-1)
+
+
+def test_exact_state_is_evaluated_at_each_face_node(reference):
+    """ADR 0012: ExactState faces get the function value at every face node."""
+    mesh = sheared_rectangle_mesh(3, 2, slope=0.3)
+    connectivity = build_connectivity(mesh)
+    face_x, face_y = face_node_coordinates(mesh, reference)
+    conditions = {
+        "left": FixedState((1.0, 0.0, 0.0, 2.5)),
+        "right": ExactState(_linear_state),
+        "top": ExactState(_linear_state),
+        "bottom": SlipWall(),
+    }
+    kind, values = resolve_boundary_conditions(connectivity, conditions, face_x, face_y)
+    tags = connectivity.boundary_tags
+    exact = np.isin(connectivity.face_tag, [tags.index("right"), tags.index("top")])
+    assert np.all(kind[exact] == EXACT_STATE)
+    assert np.allclose(values[exact], _linear_state(face_x[exact], face_y[exact]), rtol=0, atol=1e-15)
+    # The state varies along each exact face, so it is not a per-face constant.
+    assert np.ptp(values[exact][..., 0], axis=-1).min() > 0.0
+    assert np.all(values[connectivity.face_tag < 0] == 0.0)
+
+
+def test_exact_state_rejects_invalid_functions(reference):
+    mesh = rectangle_mesh(2, 2)
+    connectivity = build_connectivity(mesh)
+    face_x, face_y = face_node_coordinates(mesh, reference)
+    base = {"left": SlipWall(), "right": SlipWall(), "bottom": SlipWall()}
+
+    def wrong_shape(x, y):
+        return np.zeros(x.shape + (3,))
+
+    def not_finite(x, y):
+        return np.full(x.shape + (4,), np.nan)
+
+    with pytest.raises(ValueError, match="shape"):
+        resolve_boundary_conditions(connectivity, {**base, "top": ExactState(wrong_shape)}, face_x, face_y)
+    with pytest.raises(ValueError, match="non-finite"):
+        resolve_boundary_conditions(connectivity, {**base, "top": ExactState(not_finite)}, face_x, face_y)
+    with pytest.raises(TypeError):
+        ExactState((1.0, 0.0, 0.0, 2.5))
+    with pytest.raises(ValueError, match="Face-node coordinates"):
+        resolve_boundary_conditions(connectivity, {**base, "top": SlipWall()}, face_x[:-1], face_y[:-1])
+
+
+def test_sheared_mesh_with_zero_slope_is_the_rectangle_mesh():
+    """ADR 0012 validation: a zero shear reproduces rectangle_mesh exactly."""
+    sheared = sheared_rectangle_mesh(5, 3, (0.0, 2.0), (-1.0, 1.0), slope=0.0)
+    plain = rectangle_mesh(5, 3, (0.0, 2.0), (-1.0, 1.0))
+    assert np.array_equal(sheared.vertices, plain.vertices)
+    assert np.array_equal(sheared.elements, plain.elements)
+    assert set(sheared.boundary_edges) == set(plain.boundary_edges)
+    for tag in plain.boundary_edges:
+        assert np.array_equal(sheared.boundary_edges[tag], plain.boundary_edges[tag])
+
+
+@pytest.mark.parametrize("slope", [np.tan(np.radians(10.0)), np.tan(np.radians(35.0)), -0.4])
+def test_sheared_mesh_geometry(reference, slope):
+    """ADR 0012: the shear keeps connectivity, orientation, element areas, and
+    coincident face nodes, and turns the bottom and top into sloped lines."""
+    nx, ny = 6, 4
+    mesh = sheared_rectangle_mesh(nx, ny, slope=slope)
+    plain = rectangle_mesh(nx, ny)
+    assert mesh.num_elements == 2 * nx * ny
+    assert np.allclose(signed_areas(mesh), signed_areas(plain), rtol=1e-13)
+    assert np.all(signed_areas(mesh) > 0.0)
+    assert np.allclose(mesh.vertices[:, 1], plain.vertices[:, 1] + slope * plain.vertices[:, 0])
+
+    connectivity = build_connectivity(mesh)
+    plain_connectivity = build_connectivity(plain)
+    assert np.array_equal(connectivity.neighbor_element, plain_connectivity.neighbor_element)
+    assert np.array_equal(connectivity.face_tag, plain_connectivity.face_tag)
+
+    geometry = element_geometry(mesh)
+    tags = connectivity.boundary_tags
+    wall_normal = np.array([slope, -1.0]) / np.hypot(slope, 1.0)
+    for tag, expected in (("bottom", wall_normal), ("top", -wall_normal), ("left", (-1.0, 0.0)), ("right", (1.0, 0.0))):
+        normals = geometry.normal[connectivity.face_tag == tags.index(tag)]
+        assert len(normals) == (nx if tag in ("bottom", "top") else ny)
+        assert np.allclose(normals, expected, atol=1e-14)
+
+    x, y = node_coordinates(mesh, reference.r, reference.s)
+    partner = pair_face_nodes(mesh, connectivity, x, y, reference.face_nodes)
+    assert partner.shape == (3, reference.num_face_nodes, mesh.num_elements)
+
+    with pytest.raises(ValueError, match="slope"):
+        sheared_rectangle_mesh(2, 2, slope=np.inf)

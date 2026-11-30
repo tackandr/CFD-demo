@@ -7,18 +7,30 @@ import jax
 
 jax.config.update("jax_enable_x64", True)
 
-from .boundary import FixedState, SlipWall  # noqa: E402
-from .cases import SodShockTube, sod_shock_tube  # noqa: E402
+from .boundary import ExactState, FixedState, SlipWall  # noqa: E402
+from .cases import (  # noqa: E402
+    ObliqueShock,
+    ObliqueShockCase,
+    SodShockTube,
+    maximum_deflection_angle,
+    oblique_shock,
+    oblique_shock_final_time,
+    oblique_shock_solution,
+    sod_shock_tube,
+)
 from .fluxes import INTERFACE_FLUXES, get_interface_flux  # noqa: E402
 from .limiters import LIMITER_FUNCTIONS, get_limiter_function  # noqa: E402
-from .mesh import TriangleMesh, rectangle_mesh  # noqa: E402
+from .mesh import TriangleMesh, rectangle_mesh, sheared_rectangle_mesh  # noqa: E402
 from .solver import EulerSolver, RunResult, SolverConfig, SolverError  # noqa: E402
 
 __all__ = [
     "INTERFACE_FLUXES",
     "LIMITER_FUNCTIONS",
     "EulerSolver",
+    "ExactState",
     "FixedState",
+    "ObliqueShock",
+    "ObliqueShockCase",
     "RunResult",
     "SlipWall",
     "SodShockTube",
@@ -27,6 +39,11 @@ __all__ = [
     "TriangleMesh",
     "get_interface_flux",
     "get_limiter_function",
+    "maximum_deflection_angle",
+    "oblique_shock",
+    "oblique_shock_final_time",
+    "oblique_shock_solution",
     "rectangle_mesh",
+    "sheared_rectangle_mesh",
     "sod_shock_tube",
 ]
