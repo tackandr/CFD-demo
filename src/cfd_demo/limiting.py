@@ -30,6 +30,8 @@ DETECTION_COMPONENTS = (0, 3)
 POSITIVITY_FLOOR = 1e-13
 BISECTION_STEPS = 60
 _COEFFICIENT_TOLERANCE = 1e-12
+# Neighbor directions with a smaller sine between them are parallel to round-off.
+_PARALLEL_TOLERANCE = 1e-10
 
 
 class LimiterOperators(NamedTuple):
@@ -74,10 +76,14 @@ def _solve_neighbor_coefficients(
             other = (face + shift) % 3
             di, dj, t = d[:, face], d[:, other], target[:, face]
             determinant = di[:, 0] * dj[:, 1] - di[:, 1] * dj[:, 0]
-            safe = np.where(determinant == 0.0, 1.0, determinant)
+            # Opposite neighbors span a line, not a cone. Round-off can leave a
+            # tiny determinant that would give coefficients of about 1e15.
+            scale = np.linalg.norm(di, axis=1) * np.linalg.norm(dj, axis=1)
+            independent = np.abs(determinant) > _PARALLEL_TOLERANCE * scale
+            safe = np.where(independent, determinant, 1.0)
             a = (t[:, 0] * dj[:, 1] - t[:, 1] * dj[:, 0]) / safe
             b = (di[:, 0] * t[:, 1] - di[:, 1] * t[:, 0]) / safe
-            valid = (determinant != 0.0) & (a >= -_COEFFICIENT_TOLERANCE) & (b >= -_COEFFICIENT_TOLERANCE)
+            valid = independent & (a >= -_COEFFICIENT_TOLERANCE) & (b >= -_COEFFICIENT_TOLERANCE)
             choose = valid & (partner[:, face] < 0)
             alpha[choose, face] = np.maximum(a[choose], 0.0)
             beta[choose, face] = np.maximum(b[choose], 0.0)
