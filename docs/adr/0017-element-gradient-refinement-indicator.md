@@ -3,6 +3,7 @@
 - Status: Accepted
 - Date: 2026-12-30
 - Approval: User, 2026-12-30 (approved as written: gradient in element coordinates, normalized by the mesh-wide density range, as a separate `refine_by_element_gradient` function)
+- Amended by [ADR 0019](0019-edge-based-element-gradient-indicator.md), which measures the gradient along all three edges of an element, so that the value does not depend on the vertex order. It also corrects the factor \(\sqrt2\) stated below for that dependence to 1.618.
 
 ## Context
 

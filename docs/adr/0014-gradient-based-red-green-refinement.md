@@ -3,9 +3,10 @@
 - Status: Accepted
 - Date: 2026-11-30
 - Approval: User, 2026-11-30 (red-green closure and relative-threshold marking, then the full decision with the implementation request)
-- Amendment: 2026-11-30, limiter compatibility (see Decision). Approval: User, 2026-11-30 ("Fix in refinement": promote the parent of any limiter-rejected element to red and repeat). The additional step of splitting neighbors, for children that splitting their parent cannot fix, extends that decision and awaits the user's confirmation.
+- Amendment: 2026-11-30, limiter compatibility (see Decision). Approval: User, 2026-11-30 ("Fix in refinement": promote the parent of any limiter-rejected element to red and repeat). The additional step of splitting neighbors, for children that splitting their parent cannot fix, extends that decision and is confirmed by ADR 0018.
 - Extended by [ADR 0016](0016-modal-decay-refinement-indicator.md), which adds an error-based modal-decay indicator that reuses the closure, limiter check, and transfer of this ADR unchanged.
 - Extended by [ADR 0017](0017-element-gradient-refinement-indicator.md), which adds a gradient in element coordinates with an absolute tolerance, so that repeated refinement of a smooth feature stops.
+- Amended by [ADR 0018](0018-longest-edge-red-green-blue-closure.md), which replaces the red-green closure below with red-green-blue closure along the longest edge, so that refinement can be repeated.
 
 ## Context
 

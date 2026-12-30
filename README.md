@@ -96,10 +96,11 @@ plot_mesh(case.solver.mesh)
 gradient into four triangles and transfers the solution to the new mesh.
 An element is marked when its largest nodal density gradient is at least
 `threshold` times the largest on the mesh; `threshold` has no default. To keep
-the mesh conforming, neighbors of split elements are bisected or split too, and
-elements are split further where the ADR 0010 limiter would otherwise reject
-the mesh, so more elements than the marked ones are refined. The boundary tags
-are kept, so the same boundary conditions apply to the refined mesh:
+the mesh conforming, neighbors of split elements are split across their longest
+edge into two, three, or four triangles (ADR 0018). Elements are split further
+where the ADR 0010 limiter would otherwise reject the mesh, so more elements
+than the marked ones are refined. The boundary tags are kept, so the same
+boundary conditions apply to the refined mesh:
 
 ```python
 from cfd_demo import EulerSolver, refine_by_gradient
@@ -112,41 +113,36 @@ q = refined.state  # nodal state on the refined mesh, shape (Np, K_new, 4)
 `refined.parent` gives the old element of every new element, and
 `min_edge_length=` stops elements that are already small from being refined.
 The transferred state is the exact parent polynomial, so integrals are
-conserved, but it is not positivity-limited. After several rounds of
-refinement of the same region, `refine_by_gradient` can raise a `ValueError`
-because the limiter would reject the mesh; use a higher `threshold` or refine
-fewer times.
+conserved, but it is not positivity-limited. A refined mesh can be refined
+again. If no mesh is found that the limiter accepts, a `ValueError` is raised;
+this did not happen in the tests of ADR 0018.
 
 ### Refining recursively
 
 `refine_by_gradient` compares each element with the steepest one on the mesh,
 so it always marks something and keeps splitting the finest cells at a front.
-`refine_by_element_gradient` (ADR 0017) uses the density gradient in element
-coordinates, which scales with the element size, divided by the density range
-of the whole mesh. `tolerance` is an absolute bound on that dimensionless
-number (about the density change along an element edge as a fraction of the
-total change) and has no default. A smooth feature stops being refined once its
-elements are small enough, so a loop that resamples or re-solves and refines
-again can end by itself. A shock keeps its jump at every level, so no tolerance
-resolves it, and `min_edge_length=` is what stops the loop:
+`refine_by_element_gradient` (ADRs 0017 and 0019) uses the density gradient in
+element coordinates, which scales with the element size. It estimates the
+largest density change along an edge of the element, as a fraction of the
+density range of the whole mesh. `tolerance` is an absolute bound on that
+dimensionless number and has no default. A smooth feature stops being refined
+once its elements are small enough, so a loop that resamples or re-solves and
+refines again can end by itself. A shock keeps its jump at every level, so no
+tolerance resolves it, and `min_edge_length=` is what stops the loop:
 
 ```python
 from cfd_demo import refine_by_element_gradient
 
 mesh, q = case.solver.mesh, result.state
 for _ in range(8):
-    refined = refine_by_element_gradient(mesh, q, tolerance=0.2, min_edge_length=0.05)
+    refined = refine_by_element_gradient(mesh, q, tolerance=0.2, min_edge_length=0.02)
     if not refined.marked.any():
         break
     mesh, q = refined.mesh, refined.state  # re-solve on `mesh` here in a real loop
 ```
 
 Because the density range is taken over the whole mesh, a strong shock sets the
-scale and weak waves beside it need a smaller `tolerance`. The indicator
-depends on the vertex order of an element by up to a factor of √2, so treat
-`tolerance` as a guide. A small `tolerance` or no `min_edge_length` can reach
-the `ValueError` of the limiter check (ADR 0014) after three or four
-generations on a sheared mesh, before the marking reaches zero.
+scale and weak waves beside it need a smaller `tolerance`.
 
 ### Error-based refinement
 
@@ -185,7 +181,7 @@ new_q = transfer_state(mesh, new_mesh, parent, q)
 | `src/cfd_demo/reference_element.py` | Warp-and-blend nodes and the reference operators (ADR 0003) |
 | `src/cfd_demo/euler.py`, `fluxes.py`, `limiters.py` | Euler relations, interface fluxes, and limiter functions (ADR 0004) |
 | `src/cfd_demo/mesh.py`, `boundary.py` | Conforming triangle meshes, connectivity, and tagged boundaries (ADRs 0007, 0012) |
-| `src/cfd_demo/refinement.py` | Gradient, element-gradient, and modal-decay red-green mesh refinement and solution transfer (ADRs 0014, 0016, 0017) |
+| `src/cfd_demo/refinement.py` | Gradient, element-gradient, and modal-decay mesh refinement with red-green-blue closure, and solution transfer (ADRs 0014, 0016 to 0019) |
 | `src/cfd_demo/dg.py` | Collocated strong-form DG operator (ADR 0008) |
 | `src/cfd_demo/limiting.py` | Troubled-cell and positivity limiting (ADR 0010) |
 | `src/cfd_demo/time_integration.py`, `solver.py` | SSP-RK3 integration and the solver driver (ADR 0009) |

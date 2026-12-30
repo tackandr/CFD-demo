@@ -1,4 +1,4 @@
-"""Unit tests for indicator-based red-green mesh refinement (ADRs 0014, 0016, 0017)."""
+"""Unit tests for indicator-based red-green-blue mesh refinement (ADRs 0014, 0016 to 0019)."""
 
 from __future__ import annotations
 
@@ -85,13 +85,14 @@ def test_uniform_state_marks_nothing(reference):
     np.testing.assert_array_equal(result.state, state)
 
 
-def test_one_interior_element_gives_one_red_and_three_green_neighbors():
+def test_one_interior_element_is_closed_along_the_longest_edges():
     mesh = rectangle_mesh(4, 4)
     refined, parent = refine_elements(mesh, marked_elements(mesh, [10]))
     counts = np.bincount(parent, minlength=mesh.num_elements)
     assert counts[10] == 4
-    assert sorted(counts[counts != 1].tolist()) == [2, 2, 2, 4]
-    assert refined.num_elements == mesh.num_elements + 3 + 3
+    # The neighbor on the longest edge is bisected. The other two are also split
+    # across their own longest edges, which bisects one more element each.
+    assert sorted(counts[counts != 1].tolist()) == [2, 2, 2, 3, 3, 4]
     assert np.all(np.diff(parent) >= 0)
     build_connectivity(refined)
     assert signed_areas(refined).sum() == pytest.approx(1.0)
@@ -101,15 +102,33 @@ def test_one_interior_element_gives_one_red_and_three_green_neighbors():
     )
 
 
-def test_closure_promotes_an_element_with_two_split_edges_to_red():
-    mesh = rectangle_mesh(4, 4)
-    # Elements 10 and 18 both neighbor element 11 but not each other.
-    refined, parent = refine_elements(mesh, marked_elements(mesh, [10, 18]))
-    counts = np.bincount(parent, minlength=mesh.num_elements)
-    assert counts[[10, 11, 18]].tolist() == [4, 4, 4]
-    assert set(counts.tolist()) <= {1, 2, 4}
+@pytest.mark.parametrize("turn", [0, 1, 2])
+@pytest.mark.parametrize(
+    ("marked_neighbors", "children"),
+    [
+        (["ab"], ["a ab c", "ab b c"]),
+        (["bc"], ["a ab c", "ab b bc", "ab bc c"]),
+        (["ca"], ["a ab ca", "ca ab c", "ab b c"]),
+        (["bc", "ca"], ["a ab ca", "ab b bc", "ca bc c", "ab bc ca"]),
+    ],
+)
+def test_children_of_every_split_pattern(marked_neighbors, children, turn):
+    # A triangle abc with its longest edge ab, listed from any vertex, and one neighbor per edge.
+    vertices = np.array([(0, 0), (4, 0), (1, 2), (2, -1), (4, 2), (-1, 2)], dtype=float)
+    a, b, c = vertices[:3]
+    point = {"a": a, "b": b, "c": c, "ab": (a + b) / 2, "bc": (b + c) / 2, "ca": (c + a) / 2}
+    mesh = TriangleMesh(
+        vertices=vertices,
+        elements=np.array([np.roll([0, 1, 2], turn), (1, 0, 3), (2, 1, 4), (0, 2, 5)]),
+        boundary_edges={"wall": np.array([(0, 3), (3, 1), (1, 4), (4, 2), (2, 5), (5, 0)])},
+    )
+    marked = marked_elements(mesh, [1 + ["ab", "bc", "ca"].index(edge) for edge in marked_neighbors])
+    refined, parent = refine_elements(mesh, marked, limiter_compatible=False)
+    found = {frozenset(map(tuple, corners)) for corners in refined.vertices[refined.elements[parent == 0]]}
+    assert found == {frozenset(tuple(point[name]) for name in child.split()) for child in children}
+    assert np.count_nonzero(parent == 0) == len(children)
+    assert np.all(signed_areas(refined) > 0.0)
     build_connectivity(refined)
-    assert signed_areas(refined).sum() == pytest.approx(1.0)
 
 
 def test_refining_everything_gives_four_children_each_and_keeps_boundaries():
@@ -145,6 +164,7 @@ def test_no_marks_returns_an_identical_mesh():
 def test_transfer_reproduces_a_degree_four_polynomial_and_its_integral(reference):
     mesh = rectangle_mesh(4, 4)
     refined, parent = refine_elements(mesh, marked_elements(mesh, [10, 18, 3]))
+    assert set(np.bincount(parent).tolist()) == {1, 2, 3, 4}
 
     def polynomial(x, y):
         return (
@@ -201,7 +221,7 @@ def test_min_edge_length_prevents_marking_small_elements(reference):
     assert not refine_by_gradient(mesh, state, threshold=0.9, min_edge_length=longest).marked.any()
 
 
-def test_second_pass_refines_green_elements_and_stays_conforming(reference):
+def test_later_passes_refine_split_elements_and_stay_conforming(reference):
     mesh = rectangle_mesh(6, 6)
     step = lambda x, y: (1.0 + 0.5 * np.tanh((x + 0.3 * y - 0.6) / 0.03), 0 * x, 0 * x, 2.0 + 0 * x)  # noqa: E731
     first = refine_by_gradient(mesh, nodal(mesh, reference, step), threshold=0.3)
@@ -246,12 +266,12 @@ def random_marks(mesh, rng, fraction):
 
 
 SHEAR = np.tan(np.radians(10.0))
+STEEP_SHEAR = np.tan(np.radians(30.0))
 
 
-@pytest.mark.parametrize("slope", [0.0, SHEAR])
-def test_limiter_compatible_refinement_is_accepted_by_the_solver(slope):
-    # Plain red-green closure leaves green elements that ADR 0010 rejects.
-    mesh = sheared_rectangle_mesh(8, 8, slope=slope)
+def test_limiter_compatible_refinement_is_accepted_by_the_solver():
+    # On strongly sheared cells, closure alone leaves elements that ADR 0010 rejects.
+    mesh = sheared_rectangle_mesh(8, 8, slope=STEEP_SHEAR)
     marked = random_marks(mesh, np.random.default_rng(0), 0.15)
     plain, _ = refine_elements(mesh, marked, limiter_compatible=False)
     assert rejected(plain).any()
@@ -267,7 +287,7 @@ def test_limiter_compatible_refinement_is_accepted_by_the_solver(slope):
 
 
 def test_gradient_refinement_of_a_front_on_a_sheared_mesh_builds_a_solver(reference):
-    # The README example's failure: a front along the shear with plain closure.
+    # Like the README example, whose refined mesh EulerSolver once refused.
     mesh = sheared_rectangle_mesh(12, 12, slope=SHEAR)
     state = nodal(
         mesh,
@@ -275,8 +295,7 @@ def test_gradient_refinement_of_a_front_on_a_sheared_mesh_builds_a_solver(refere
         lambda x, y: (1.0 + 0.5 * np.tanh((y - SHEAR * x - 0.4 - 0.2 * x) / 0.03), 0 * x, 0 * x, 2.0 + 0 * x),
     )
     result = refine_by_gradient(mesh, state, threshold=0.3)
-    plain, _ = refine_elements(mesh, result.marked, limiter_compatible=False)
-    assert rejected(plain).any()
+    assert result.marked.any()
     assert not rejected(result.mesh).any()
     solver_for(result.mesh)
 
@@ -284,19 +303,62 @@ def test_gradient_refinement_of_a_front_on_a_sheared_mesh_builds_a_solver(refere
 def test_a_second_refinement_splits_neighbors_of_children_that_cannot_be_fixed():
     # Children of a split element are similar to it, so splitting the parent
     # again does not help; its neighbors are split instead.
-    base = sheared_rectangle_mesh(8, 8, slope=SHEAR)
+    base = rectangle_mesh(4, 16)
     rng = np.random.default_rng(0)
     mesh, _ = refine_elements(base, random_marks(base, rng, 0.15))
     marked = random_marks(mesh, rng, 0.15)
     assert rejected(refine_elements(mesh, marked, limiter_compatible=False)[0]).any()
 
-    refined, parent = refine_elements(mesh, marked)
+    refined, _ = refine_elements(mesh, marked)
     assert not rejected(refined).any()
     solver_for(refined)
 
 
+def smallest_angle(mesh):
+    corners = mesh.vertices[mesh.elements]
+    ahead, behind = np.roll(corners, -1, axis=1) - corners, np.roll(corners, 1, axis=1) - corners
+    lengths = np.linalg.norm(ahead, axis=-1) * np.linalg.norm(behind, axis=-1)
+    return np.degrees(np.arccos(np.sum(ahead * behind, axis=-1) / lengths)).min()
+
+
+@pytest.mark.parametrize(
+    "start",
+    [rectangle_mesh(4, 4), rectangle_mesh(2, 8), sheared_rectangle_mesh(4, 4, slope=STEEP_SHEAR)],
+    ids=["square cells", "4:1 cells", "sheared cells"],
+)
+def test_refinement_can_be_repeated_without_losing_the_angles_or_the_solver(start):
+    # With the red-green closure of ADR 0014, all three raise by the fifth pass (ADR 0018).
+    mesh, rng = start, np.random.default_rng(0)
+    for _ in range(5):
+        mesh, _ = refine_elements(mesh, random_marks(mesh, rng, 0.15))
+        assert smallest_angle(mesh) >= 0.5 * smallest_angle(start)
+    assert signed_areas(mesh).sum() == pytest.approx(signed_areas(start).sum())
+    solver_for(mesh)
+
+
+@pytest.mark.parametrize(("turn", "shift"), [(1, (0.0, 0.0)), (2, (0.0, 0.0)), (0, (0.1, 0.3))])
+def test_refined_mesh_does_not_depend_on_the_starting_vertices_or_the_position(turn, shift):
+    # Bisecting 4:1 cells gives isosceles triangles, so the next pass has to
+    # choose between equally long edges. The shift changes their round-off.
+    base = rectangle_mesh(16, 4)
+    rng = np.random.default_rng(0)
+    mesh, _ = refine_elements(base, random_marks(base, rng, 0.15))
+    marked = random_marks(mesh, rng, 0.15)
+    moved = TriangleMesh(
+        vertices=mesh.vertices + shift,
+        elements=np.roll(mesh.elements, turn, axis=1),
+        boundary_edges=mesh.boundary_edges,
+    )
+
+    def triangles(mesh):
+        refined, _ = refine_elements(mesh, marked)
+        return np.unique(np.sort(refined.elements, axis=1), axis=0)
+
+    np.testing.assert_array_equal(triangles(moved), triangles(mesh))
+
+
 def test_failures_of_the_input_mesh_are_not_attributed_to_the_refinement():
-    mesh = rectangle_mesh(8, 8)
+    mesh = sheared_rectangle_mesh(8, 8, slope=STEEP_SHEAR)
     marked = random_marks(mesh, np.random.default_rng(0), 0.15)
     plain, _ = refine_elements(mesh, marked, limiter_compatible=False)
     assert rejected(plain).any()
@@ -494,7 +556,7 @@ def test_invalid_modal_input_is_rejected(reference):
         refine_by_modal_decay(mesh, bad, tolerance=0.1)
 
 
-# --- Gradient in element coordinates (ADR 0017) ------------------------------
+# --- Gradient in element coordinates (ADRs 0017 and 0019) --------------------
 
 
 def front(width):
@@ -509,16 +571,27 @@ def linear_density(x, y):
     return 1.0 + 0.7 * x - 0.4 * y, 0 * x, 0 * x, 2.0 + 0 * x
 
 
-def test_element_gradient_of_a_linear_density_is_the_edge_differences_over_the_range(reference):
+def test_element_gradient_of_a_linear_density_is_the_largest_edge_difference_over_the_range(reference):
     mesh = sheared_rectangle_mesh(2, 2, slope=0.3)
     state = nodal(mesh, reference, linear_density)
     corner = mesh.vertices[mesh.elements]
     values = 0.7 * corner[..., 0] - 0.4 * corner[..., 1]
-    first, second = values[:, 1] - values[:, 0], values[:, 2] - values[:, 0]
+    largest = np.abs(np.roll(values, -1, axis=1) - values).max(axis=1)
     density_range = state[..., 0].max() - state[..., 0].min()
-    np.testing.assert_allclose(
-        element_gradient_indicator(state, reference), np.hypot(first, second) / density_range, rtol=1e-11
-    )
+    np.testing.assert_allclose(element_gradient_indicator(state, reference), largest / density_range, rtol=1e-11)
+
+
+def test_element_gradient_does_not_depend_on_the_starting_vertex(reference):
+    mesh = sheared_rectangle_mesh(4, 4, slope=0.3)
+    expected = element_gradient_indicator(nodal(mesh, reference, front(0.1)), reference)
+    for turn in (1, 2):
+        turned = TriangleMesh(
+            vertices=mesh.vertices,
+            elements=np.roll(mesh.elements, turn, axis=1),
+            boundary_edges=mesh.boundary_edges,
+        )
+        indicator = element_gradient_indicator(nodal(turned, reference, front(0.1)), reference)
+        np.testing.assert_allclose(indicator, expected, rtol=1e-10)
 
 
 def test_element_gradient_is_zero_for_a_uniform_or_round_off_range_and_invariant_to_the_scale(reference):
@@ -537,12 +610,12 @@ def test_element_gradient_is_zero_for_a_uniform_or_round_off_range_and_invariant
     np.testing.assert_allclose(element_gradient_indicator(other, reference), indicator, rtol=1e-11)
 
 
-def test_one_red_split_roughly_halves_the_element_gradient(reference):
+def test_a_split_into_four_halves_the_element_gradient_of_a_linear_density(reference):
     mesh = sheared_rectangle_mesh(4, 4, slope=SHEAR)
-    refined, _ = refine_elements(mesh, np.ones(mesh.num_elements, dtype=bool))
-    coarse = element_gradient_indicator(nodal(mesh, reference, linear_density), reference).max()
-    fine = element_gradient_indicator(nodal(refined, reference, linear_density), reference).max()
-    assert 0.4 < fine / coarse < 0.75
+    refined, parent = refine_elements(mesh, np.ones(mesh.num_elements, dtype=bool))
+    coarse = element_gradient_indicator(nodal(mesh, reference, linear_density), reference)
+    fine = element_gradient_indicator(nodal(refined, reference, linear_density), reference)
+    np.testing.assert_allclose(fine, 0.5 * coarse[parent], rtol=1e-10)
 
 
 def refine_repeatedly(function, tolerance, passes, min_edge_length=0.0):

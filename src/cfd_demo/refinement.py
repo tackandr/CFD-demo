@@ -1,12 +1,13 @@
-"""Indicator-based local mesh refinement with red-green closure (ADRs 0014, 0016, 0017).
+"""Indicator-based local mesh refinement with red-green-blue closure (ADRs 0014, 0016 to 0019).
 
 Elements with a large density gradient (ADR 0014), a large share of the
 density in the highest-degree modes (ADR 0016), or a large density gradient in
-element coordinates (ADR 0017) are split into four triangles
-(red refinement). Neighbors are split as needed to keep the mesh conforming (ADR
-0007): an element with one split edge is bisected (green), and an element with
-two or three split edges is split into four. The nodal solution is transferred
-by restricting each parent's degree-four polynomial to its children.
+element coordinates (ADRs 0017 and 0019) are split into four triangles (red
+refinement). Neighbors are split as needed to keep the mesh conforming (ADR
+0007). They are always split across their longest edge (ADR 0018), into two
+(green), three (blue), or four elements for one, two, or three split edges. The
+nodal solution is transferred by restricting each parent's degree-four
+polynomial to its children.
 
 Everything runs on the host in NumPy float64.
 """
@@ -21,8 +22,10 @@ from .limiting import rejected_elements
 from .mesh import NUM_FACES, TriangleMesh, build_connectivity, element_geometry, node_coordinates
 from .reference_element import ReferenceTriangle, build_reference_triangle, mode_indices, vandermonde_2d
 
-# Indicators at most this multiple of max|rho| / h_min are round-off (ADR 0014).
+# Density changes of at most this fraction of max|rho| are round-off (ADRs 0014 and 0017).
 ROUNDOFF_FACTOR = 1e-10
+# Edges this close to an element's longest, relatively, are equally long (ADR 0018).
+EDGE_TIE_TOLERANCE = 1e-10
 
 
 def _read_only(array: np.ndarray) -> np.ndarray:
@@ -103,19 +106,23 @@ def element_gradient_indicator(state, reference: ReferenceTriangle | None = None
     ``state`` is the nodal conserved state of shape (Np, K, nvar) with density
     as component 0. With ``rho_r`` and ``rho_s`` the nodal derivatives with
     respect to the reference coordinates (ADR 0008), the result is
-    ``2 max_n sqrt(rho_r^2 + rho_s^2) / (max rho - min rho)``, where the range
-    is taken over all nodes of the mesh (ADR 0017). It estimates the density
-    change along an element edge as a fraction of the total change, so it
-    scales with the element size for a smooth field and stays near the jump for
-    a discontinuity. It is 0 where the density is uniform, and for every
-    element when the mesh-wide range is round-off.
+    ``2 max_n max(|rho_r|, |rho_s|, |rho_s - rho_r|) / (max rho - min rho)``,
+    where the range is taken over all nodes of the mesh (ADRs 0017 and 0019).
+    The three terms are the derivatives along the element's three edges, so the
+    result estimates the largest density change along an edge as a fraction of
+    the total change and does not depend on the vertex order. It scales with
+    the element size for a smooth field and stays near the jump for a
+    discontinuity. It is 0 where the density is uniform, and for every element
+    when the mesh-wide range is round-off.
     """
     reference = reference or build_reference_triangle()
     rho = _nodal_density(state, reference)
     density_range = rho.max() - rho.min()
     if density_range <= ROUNDOFF_FACTOR * np.abs(rho).max():
         return np.zeros(rho.shape[1])
-    return 2.0 * np.hypot(reference.dr @ rho, reference.ds @ rho).max(axis=0) / density_range
+    rho_r, rho_s = reference.dr @ rho, reference.ds @ rho
+    along_edges = np.abs([rho_r, rho_s, rho_s - rho_r])  # (3, Np, K)
+    return 2.0 * along_edges.max(axis=(0, 1)) / density_range
 
 
 def modal_indicator(state, reference: ReferenceTriangle | None = None) -> np.ndarray:
@@ -141,7 +148,7 @@ def modal_indicator(state, reference: ReferenceTriangle | None = None) -> np.nda
 
 
 def _split_with_closure(mesh: TriangleMesh, marked: np.ndarray) -> tuple[TriangleMesh, np.ndarray]:
-    """Red-green closure of the ``marked`` elements, without the limiter check."""
+    """Red-green-blue closure of the ``marked`` elements, without the limiter check (ADR 0018)."""
     num_elements = mesh.num_elements
     elements = mesh.elements
     num_vertices = len(mesh.vertices)
@@ -150,51 +157,46 @@ def _split_with_closure(mesh: TriangleMesh, marked: np.ndarray) -> tuple[Triangl
     edges, edge_of_face = np.unique(keys, axis=0, return_inverse=True)
     edge_of_face = edge_of_face.reshape(num_elements, NUM_FACES)
 
+    # Of equally long edges, the one with the lowest number counts as the longest,
+    # so that neither round-off nor an element's starting vertex decides.
+    start, end = mesh.vertices[edges[:, 0]], mesh.vertices[edges[:, 1]]
+    length = np.linalg.norm(end - start, axis=1)[edge_of_face]
+    tied = length >= (1.0 - EDGE_TIE_TOLERANCE) * length.max(axis=1, keepdims=True)
+    longest = np.argmin(np.where(tied, edge_of_face, len(edges)), axis=1)
+    longest_edge = edge_of_face[np.arange(num_elements), longest]
+
     split = np.zeros(len(edges), dtype=bool)
     split[edge_of_face[marked]] = True
     while True:
-        promoted = split[edge_of_face].sum(axis=1) >= 2
-        closed = split.copy()
-        closed[edge_of_face[promoted]] = True
-        if np.array_equal(closed, split):
+        required = longest_edge[split[edge_of_face].any(axis=1)]
+        if split[required].all():
             break
-        split = closed
+        split[required] = True
 
     midpoint_vertex = np.full(len(edges), -1, dtype=np.int64)
     midpoint_vertex[split] = num_vertices + np.arange(np.count_nonzero(split))
-    midpoints = 0.5 * (mesh.vertices[edges[split, 0]] + mesh.vertices[edges[split, 1]])
-    vertices = np.concatenate([mesh.vertices, midpoints])
+    vertices = np.concatenate([mesh.vertices, 0.5 * (start[split] + end[split])])
 
-    num_split = split[edge_of_face].sum(axis=1)
-    red = num_split == NUM_FACES
-    green = num_split == 1
-    num_children = np.where(red, 4, np.where(green, 2, 1))
-    first_child = np.cumsum(num_children) - num_children
-    children = np.empty((int(num_children.sum()), 3), dtype=np.int64)
-
-    plain = ~(red | green)
-    children[first_child[plain]] = elements[plain]
-
-    # m[:, i] is the midpoint of the edge from local vertex i to i + 1.
+    # m[:, i] is the midpoint of the edge from local vertex i to i + 1, or -1 if
+    # that edge is not split. a, b, c are the vertices from the longest edge a-b
+    # on, and ab, bc, ca are the midpoints between them.
     m = midpoint_vertex[edge_of_face]
-    v0, v1, v2 = elements[:, 0], elements[:, 1], elements[:, 2]
-    m0, m1, m2 = m[:, 0], m[:, 1], m[:, 2]
-    first = first_child[red]
-    children[first] = np.stack([v0, m0, m2], axis=-1)[red]
-    children[first + 1] = np.stack([m0, v1, m1], axis=-1)[red]
-    children[first + 2] = np.stack([m2, m1, v2], axis=-1)[red]
-    children[first + 3] = np.stack([m0, m1, m2], axis=-1)[red]
-
-    # Bisect a green element through the midpoint of its split edge f.
-    face = np.argmax(split[edge_of_face], axis=1)[green]
-    rows = np.arange(num_elements)[green]
-    a, b, c = (elements[rows, (face + k) % NUM_FACES] for k in range(3))
-    mid = m[rows, face]
-    first = first_child[green]
-    children[first] = np.stack([a, mid, c], axis=-1)
-    children[first + 1] = np.stack([mid, b, c], axis=-1)
-
-    parent = np.repeat(np.arange(num_elements), num_children)
+    v0, v1, v2 = elements.T
+    m0, m1, m2 = m.T
+    turn = (longest[:, None] + np.arange(NUM_FACES)) % NUM_FACES
+    a, b, c = np.take_along_axis(elements, turn, axis=1).T
+    ab, bc, ca = np.take_along_axis(m, turn, axis=1).T
+    children = np.full((num_elements, 4, 3), -1, dtype=np.int64)
+    children[:, 0] = elements
+    for pattern, triangles in (
+        ((ab >= 0) & (bc < 0) & (ca < 0), [(a, ab, c), (ab, b, c)]),
+        ((ab >= 0) & (bc >= 0) & (ca < 0), [(a, ab, c), (ab, b, bc), (ab, bc, c)]),
+        ((ab >= 0) & (bc < 0) & (ca >= 0), [(a, ab, ca), (ca, ab, c), (ab, b, c)]),
+        ((ab >= 0) & (bc >= 0) & (ca >= 0), [(v0, m0, m2), (m0, v1, m1), (m2, m1, v2), (m0, m1, m2)]),
+    ):
+        children[pattern, : len(triangles)] = np.array(triangles)[..., pattern].transpose(2, 0, 1)
+    present = children[..., 0] >= 0
+    parent = np.nonzero(present)[0]
 
     edge_keys = edges[:, 0] * num_vertices + edges[:, 1]
     boundary_edges = {}
@@ -214,21 +216,22 @@ def _split_with_closure(mesh: TriangleMesh, marked: np.ndarray) -> tuple[Triangl
                 np.stack([mid, cut[:, 1]], axis=-1),
             ]
         )
-    return TriangleMesh(vertices=vertices, elements=children, boundary_edges=boundary_edges), parent
+    return TriangleMesh(vertices=vertices, elements=children[present], boundary_edges=boundary_edges), parent
 
 
 def refine_elements(
     mesh: TriangleMesh, marked, *, limiter_compatible: bool = True
 ) -> tuple[TriangleMesh, np.ndarray]:
-    """Split the ``marked`` elements into four and close the mesh (ADR 0014).
+    """Split the ``marked`` elements into four and close the mesh (ADRs 0014 and 0018).
 
-    Neighbors are split as needed to keep the mesh conforming. With
-    ``limiter_compatible`` (the default), the parent of every new element that
-    the ADR 0010 limiter would reject is also split into four, and the check
-    repeats, so that ``EulerSolver`` accepts the result. If that parent is
-    already split into four, the parents of the element's neighbors are split
-    instead. This needs a tagged mesh. Elements of ``mesh`` that the limiter
-    already rejects are not treated as failures.
+    Neighbors are split across their longest edge, into two to four elements,
+    as needed to keep the mesh conforming. With ``limiter_compatible`` (the
+    default), the parent of every new element that the ADR 0010 limiter would
+    reject is also split into four, and the check repeats, so that
+    ``EulerSolver`` accepts the result. If that parent is already split into
+    four, the parents of the element's neighbors are split instead. This needs
+    a tagged mesh. Elements of ``mesh`` that the limiter already rejects are not
+    treated as failures.
 
     Returns the refined mesh and ``parent``, the old element index of each new
     element. Children of one parent are contiguous, in the order of their
@@ -265,8 +268,7 @@ def refine_elements(
             raise ValueError(
                 f"{int(rejected.sum())} refined elements have no nonnegative Cockburn-Shu "
                 "neighbor coefficients (ADR 0010) and splitting more elements does not help. "
-                "Meshes that were already refined several times can reach this; "
-                "use a higher threshold, or refine fewer times."
+                "Mark fewer elements, or start from a mesh with better-shaped elements."
             )
         marked[candidates] = True
         refined, parent = _split_with_closure(mesh, marked)
@@ -330,10 +332,7 @@ def refine_by_gradient(
         conforming and acceptable to the ADR 0010 limiter, so more elements
         than the marked ones may be refined. The mesh must be tagged.
     """
-    if not 0.0 < threshold <= 1.0:
-        raise ValueError("threshold must be in (0, 1].")
-    if not (np.isfinite(min_edge_length) and min_edge_length >= 0.0):
-        raise ValueError("min_edge_length must be finite and nonnegative.")
+    _check_marking_arguments("threshold", threshold, min_edge_length)
     reference = build_reference_triangle()
     state = _check_state(mesh, reference, state)
 
@@ -404,7 +403,7 @@ def refine_by_element_gradient(
     tolerance: float,
     min_edge_length: float = 0.0,
 ) -> RefinementResult:
-    """Refine the elements whose density changes too much along an edge (ADR 0017).
+    """Refine the elements whose density changes too much along an edge (ADRs 0017 and 0019).
 
     Args:
         mesh: The mesh to refine.
