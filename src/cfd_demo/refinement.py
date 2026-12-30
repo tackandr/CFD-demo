@@ -1,7 +1,8 @@
-"""Gradient-based local mesh refinement with red-green closure (ADR 0014).
+"""Indicator-based local mesh refinement with red-green closure (ADRs 0014, 0016).
 
-Elements with a large density gradient are split into four triangles (red
-refinement). Neighbors are split as needed to keep the mesh conforming (ADR
+Elements with a large density gradient (ADR 0014) or a large share of the
+density in the highest-degree modes (ADR 0016) are split into four triangles
+(red refinement). Neighbors are split as needed to keep the mesh conforming (ADR
 0007): an element with one split edge is bisected (green), and an element with
 two or three split edges is split into four. The nodal solution is transferred
 by restricting each parent's degree-four polynomial to its children.
@@ -17,7 +18,7 @@ import numpy as np
 
 from .limiting import rejected_elements
 from .mesh import NUM_FACES, TriangleMesh, build_connectivity, element_geometry, node_coordinates
-from .reference_element import ReferenceTriangle, build_reference_triangle, vandermonde_2d
+from .reference_element import ReferenceTriangle, build_reference_triangle, mode_indices, vandermonde_2d
 
 # Indicators at most this multiple of max|rho| / h_min are round-off (ADR 0014).
 ROUNDOFF_FACTOR = 1e-10
@@ -31,13 +32,16 @@ def _read_only(array: np.ndarray) -> np.ndarray:
 
 @dataclass(frozen=True, eq=False)
 class RefinementResult:
-    """Outcome of :func:`refine_by_gradient`.
+    """Outcome of :func:`refine_by_gradient` or :func:`refine_by_modal_decay`.
 
     Attributes:
         mesh: The refined conforming mesh, with the boundary tags of the input.
         state: Transferred nodal state, shape (Np, K_new, 4).
         parent: Index of the old element containing each new element, (K_new,).
-        indicator: Maximum nodal density-gradient magnitude per old element, (K,).
+        indicator: Indicator of the criterion that was used, per old element,
+            (K,): the maximum nodal density-gradient magnitude for
+            :func:`refine_by_gradient`, the modal-decay fraction for
+            :func:`refine_by_modal_decay`.
         marked: Old elements marked by the indicator, (K,) bool. Closure and
             the limiter check may split further elements.
     """
@@ -72,6 +76,32 @@ def gradient_indicator(mesh: TriangleMesh, state, reference: ReferenceTriangle |
     rho_x = geometry.rx * rho_r + geometry.sx * rho_s
     rho_y = geometry.ry * rho_r + geometry.sy * rho_s
     return np.hypot(rho_x, rho_y).max(axis=0)
+
+
+def modal_indicator(state, reference: ReferenceTriangle | None = None) -> np.ndarray:
+    """Fraction of each element's density energy in its highest-degree modes.
+
+    ``state`` is the nodal conserved state of shape (Np, K, nvar) with density
+    as component 0. The result is the Persson-Peraire indicator
+    ``sum(c_ij^2, i + j = p) / sum(c_ij^2)`` of the orthonormal modal
+    coefficients ``c = V^-1 rho`` (ADR 0016). It lies in [0, 1], does not depend
+    on the element size or shape, and is 0 for a polynomial of degree below
+    ``p`` and for zero density.
+
+    The stored state is the output of the ADR 0010 limiter, so a limited
+    (linear) element has an indicator of 0 even where it contains a shock.
+    """
+    reference = reference or build_reference_triangle()
+    state = np.asarray(state, dtype=np.float64)
+    if state.ndim != 3 or state.shape[0] != reference.num_nodes:
+        raise ValueError(f"state must have shape ({reference.num_nodes}, K, nvar).")
+    if not np.all(np.isfinite(state)):
+        raise ValueError("state must be finite.")
+    coefficients = np.linalg.solve(reference.vandermonde, state[..., 0])
+    top = np.array([i + j == reference.degree for i, j in mode_indices(reference.degree)])
+    energy = np.sum(coefficients**2, axis=0)
+    top_energy = np.sum(coefficients[top] ** 2, axis=0)
+    return np.divide(top_energy, energy, out=np.zeros_like(energy), where=energy > 0.0)
 
 
 def _split_with_closure(mesh: TriangleMesh, marked: np.ndarray) -> tuple[TriangleMesh, np.ndarray]:
@@ -279,6 +309,12 @@ def refine_by_gradient(
     if largest > noise:
         marked = (indicator >= threshold * largest) & (edge_length.max(axis=1) > min_edge_length)
 
+    return _refine_marked(mesh, state, reference, indicator, marked)
+
+
+def _refine_marked(
+    mesh: TriangleMesh, state: np.ndarray, reference: ReferenceTriangle, indicator: np.ndarray, marked: np.ndarray
+) -> RefinementResult:
     refined, parent = refine_elements(mesh, marked)
     return RefinementResult(
         mesh=refined,
@@ -287,3 +323,42 @@ def refine_by_gradient(
         indicator=_read_only(indicator),
         marked=_read_only(marked),
     )
+
+
+def refine_by_modal_decay(
+    mesh: TriangleMesh,
+    state,
+    *,
+    tolerance: float,
+    min_edge_length: float = 0.0,
+) -> RefinementResult:
+    """Refine the elements whose highest-degree modes carry too much density (ADR 0016).
+
+    Args:
+        mesh: The mesh to refine.
+        state: Nodal conserved state, shape (Np, K, 4), density first.
+        tolerance: Absolute bound in (0, 1] on :func:`modal_indicator`. An
+            element is marked when its indicator is at least ``tolerance``. The
+            indicator is dimensionless, so the same value means the same
+            resolution on every mesh and flow. There is no default.
+        min_edge_length: Elements whose longest edge is at most this length
+            are never marked.
+
+    Returns:
+        The refined mesh with the transferred state, as for
+        :func:`refine_by_gradient`. The indicator reads the limited state, so
+        it is 0 in linear (limited) elements and does not find a shock that the
+        ADR 0010 limiter has flattened; combine it with
+        :func:`gradient_indicator` for such flows (ADR 0016).
+    """
+    if not (np.isfinite(tolerance) and 0.0 < tolerance <= 1.0):
+        raise ValueError("tolerance must be in (0, 1].")
+    if not (np.isfinite(min_edge_length) and min_edge_length >= 0.0):
+        raise ValueError("min_edge_length must be finite and nonnegative.")
+    reference = build_reference_triangle()
+    state = _check_state(mesh, reference, state)
+
+    indicator = modal_indicator(state, reference)
+    edge_length = element_geometry(mesh).edge_length
+    marked = (indicator >= tolerance) & (edge_length.max(axis=1) > min_edge_length)
+    return _refine_marked(mesh, state, reference, indicator, marked)

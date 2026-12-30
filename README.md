@@ -117,6 +117,36 @@ refinement of the same region, `refine_by_gradient` can raise a `ValueError`
 because the limiter would reject the mesh; use a higher `threshold` or refine
 fewer times.
 
+### Error-based refinement
+
+`refine_by_modal_decay` (ADR 0016) refines where the degree-four polynomial of
+an element does not resolve the density. Its indicator
+(`cfd_demo.refinement.modal_indicator`) is the fraction of the density's modal
+energy in the highest-degree modes, a dimensionless number in [0, 1] that
+falls by about 2⁻⁸ for each uniform split of a smooth field. `tolerance` is an
+absolute bound on it and has no default:
+
+```python
+from cfd_demo import refine_by_modal_decay
+
+refined = refine_by_modal_decay(mesh, q, tolerance=1e-6)
+```
+
+The indicator reads the stored, limited state. A cell that the ADR 0010 limiter
+has made linear has an indicator of 0 even if it holds a shock, so this
+criterion finds under-resolved smooth and unlimited regions, not limited
+shocks. To refine both, mark with either criterion and pass the union to the
+public `refine_elements` and `transfer_state`:
+
+```python
+from cfd_demo.refinement import gradient_indicator, modal_indicator, refine_elements, transfer_state
+
+gradient = gradient_indicator(mesh, q)
+marked = (gradient >= 0.3 * gradient.max()) | (modal_indicator(q) >= 1e-6)
+new_mesh, parent = refine_elements(mesh, marked)
+new_q = transfer_state(mesh, new_mesh, parent, q)
+```
+
 ## Layout
 
 | Path | Contents |
@@ -124,7 +154,7 @@ fewer times.
 | `src/cfd_demo/reference_element.py` | Warp-and-blend nodes and the reference operators (ADR 0003) |
 | `src/cfd_demo/euler.py`, `fluxes.py`, `limiters.py` | Euler relations, interface fluxes, and limiter functions (ADR 0004) |
 | `src/cfd_demo/mesh.py`, `boundary.py` | Conforming triangle meshes, connectivity, and tagged boundaries (ADRs 0007, 0012) |
-| `src/cfd_demo/refinement.py` | Gradient-based red-green mesh refinement and solution transfer (ADR 0014) |
+| `src/cfd_demo/refinement.py` | Gradient and modal-decay red-green mesh refinement and solution transfer (ADRs 0014, 0016) |
 | `src/cfd_demo/dg.py` | Collocated strong-form DG operator (ADR 0008) |
 | `src/cfd_demo/limiting.py` | Troubled-cell and positivity limiting (ADR 0010) |
 | `src/cfd_demo/time_integration.py`, `solver.py` | SSP-RK3 integration and the solver driver (ADR 0009) |

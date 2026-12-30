@@ -1,4 +1,4 @@
-"""Unit tests for gradient-based red-green mesh refinement (ADR 0014)."""
+"""Unit tests for indicator-based red-green mesh refinement (ADRs 0014, 0016)."""
 
 from __future__ import annotations
 
@@ -18,10 +18,12 @@ from cfd_demo.mesh import (
     sheared_rectangle_mesh,
     signed_areas,
 )
-from cfd_demo.reference_element import build_reference_triangle
+from cfd_demo.reference_element import build_reference_triangle, mode_indices
 from cfd_demo.refinement import (
     gradient_indicator,
+    modal_indicator,
     refine_by_gradient,
+    refine_by_modal_decay,
     refine_elements,
     transfer_state,
 )
@@ -342,3 +344,149 @@ def test_invalid_input_is_rejected(reference):
     )
     with pytest.raises(ValueError, match="not edges of any element"):
         refine_elements(stray, np.zeros(stray.num_elements, dtype=bool))
+
+
+# --- Modal-decay indicator (ADR 0016) ---------------------------------------
+
+
+def modal_density(reference, weights):
+    """Nodal density (Np, K) from per-element modal coefficients (Nmodes, K)."""
+    return reference.vandermonde @ np.asarray(weights, dtype=float)
+
+
+def with_density(rho):
+    """Conserved-looking state (Np, K, 4) whose density is ``rho``."""
+    return np.stack([rho, 0.2 * rho, 0 * rho, 2.0 + 0 * rho], axis=-1)
+
+
+def smooth_wave(x, y):
+    return (1.0 + 0.3 * np.sin(4.0 * x) * np.cos(3.0 * y), 0 * x, 0 * x, 2.0 + 0 * x)
+
+
+def test_modal_indicator_measures_the_top_degree_share_of_the_density(reference):
+    modes = mode_indices(reference.degree)
+    top = [k for k, (i, j) in enumerate(modes) if i + j == reference.degree]
+    lower = [k for k, (i, j) in enumerate(modes) if i + j < reference.degree]
+    weights = np.zeros((len(modes), 4))
+    weights[lower, 0] = np.linspace(1.0, -2.0, len(lower))  # degree at most three
+    weights[top[2], 1] = 1.7  # one degree-four mode
+    weights[0, 2], weights[top[0], 2] = 1.0, 0.5
+    weights[lower[3], 3], weights[top[1], 3] = 2.0, 1.0
+    weights[top[3], 3] = 1.0
+    indicator = modal_indicator(with_density(modal_density(reference, weights)), reference)
+    np.testing.assert_allclose(indicator, [0.0, 1.0, 0.25 / 1.25, 2.0 / 6.0], atol=1e-14)
+    # Only the density is read, and the scale of the density does not matter.
+    state = with_density(modal_density(reference, weights))
+    state[..., 1:] = np.random.default_rng(0).normal(size=state[..., 1:].shape)
+    np.testing.assert_allclose(modal_indicator(3.0 * state, reference), indicator, atol=1e-14)
+
+
+def test_modal_indicator_of_a_uniform_or_zero_density_is_zero(reference):
+    uniform = with_density(np.full((reference.num_nodes, 3), 1.3))
+    np.testing.assert_array_equal(modal_indicator(uniform, reference) < 1e-28, True)
+    np.testing.assert_array_equal(modal_indicator(with_density(np.zeros((reference.num_nodes, 3))), reference), 0.0)
+
+
+def test_modal_indicator_of_a_smooth_field_falls_by_about_two_to_the_minus_eight_per_split(reference):
+    mesh = rectangle_mesh(4, 4)
+    refined, _ = refine_elements(mesh, np.ones(mesh.num_elements, dtype=bool))
+    coarse = modal_indicator(nodal(mesh, reference, smooth_wave), reference).max()
+    fine = modal_indicator(nodal(refined, reference, smooth_wave), reference).max()
+    assert 1.0 / 400.0 < fine / coarse < 1.0 / 100.0
+
+
+def modal_state(reference, top_coefficients):
+    """Density 1 plus a degree-four mode of the given size on each element."""
+    top = next(k for k, (i, j) in enumerate(mode_indices(reference.degree)) if i + j == reference.degree)
+    weights = np.zeros((reference.num_nodes, len(top_coefficients)))
+    weights[0], weights[top] = 1.0, top_coefficients
+    return with_density(modal_density(reference, weights))
+
+
+def test_modal_marking_follows_the_tolerance_and_the_minimum_edge_length(reference):
+    mesh = rectangle_mesh(2, 2)
+    amplitudes = np.array([0.0, 0.0, 0.1, 0.5, 0.0, 0.0, 0.0, 0.0])
+    state = modal_state(reference, amplitudes)
+    expected = amplitudes**2 / (1.0 + amplitudes**2)
+    result = refine_by_modal_decay(mesh, state, tolerance=0.05)
+    np.testing.assert_allclose(result.indicator, expected, atol=1e-14)
+    np.testing.assert_array_equal(np.flatnonzero(result.marked), [3])
+    np.testing.assert_array_equal(np.flatnonzero(refine_by_modal_decay(mesh, state, tolerance=0.005).marked), [2, 3])
+    longest = element_geometry(mesh).edge_length.max()
+    assert not refine_by_modal_decay(mesh, state, tolerance=0.005, min_edge_length=longest).marked.any()
+    assert refine_by_modal_decay(mesh, state, tolerance=0.05).mesh.num_elements > mesh.num_elements
+
+
+def test_modal_refinement_of_a_uniform_state_changes_nothing(reference):
+    mesh = rectangle_mesh(3, 3)
+    state = nodal(mesh, reference, lambda x, y: (1.3 + 0 * x, 0.2 + 0 * x, 0 * x, 2.0 + 0 * x))
+    result = refine_by_modal_decay(mesh, state, tolerance=1e-12)
+    assert not result.marked.any()
+    assert result.mesh.num_elements == mesh.num_elements
+    np.testing.assert_array_equal(result.state, state)
+
+
+@pytest.mark.parametrize("slope", [0.0, SHEAR])
+def test_modal_refinement_of_a_smooth_field_builds_a_solver(reference, slope):
+    mesh = sheared_rectangle_mesh(4, 4, slope=slope)
+    state = nodal(mesh, reference, smooth_wave)
+    indicator = modal_indicator(state, reference)
+    result = refine_by_modal_decay(mesh, state, tolerance=np.quantile(indicator, 0.75))
+    assert 0 < result.marked.sum() < mesh.num_elements
+    build_connectivity(result.mesh)
+    assert not rejected(result.mesh).any()
+    solver_for(result.mesh)
+    assert signed_areas(result.mesh).sum() == pytest.approx(signed_areas(mesh).sum())
+    # The error of the transferred field drops with the next uniform refinement.
+    again = refine_by_modal_decay(result.mesh, nodal(result.mesh, reference, smooth_wave), tolerance=1.0)
+    assert again.indicator.max() < indicator.max()
+
+
+def test_modal_indicator_does_not_see_a_limited_element_and_gradient_marking_completes_it(reference):
+    # A limited cell is linear, so its modal indicator is zero (ADR 0016).
+    mesh = rectangle_mesh(4, 4)
+    state = nodal(mesh, reference, smooth_wave)
+    x, y = node_coordinates(mesh, reference.r, reference.s)
+    limited = 5
+    state[:, limited, 0] = 1.0 + 3.0 * x[:, limited] - 2.0 * y[:, limited]
+    indicator = modal_indicator(state, reference)
+    assert indicator[limited] < 1e-24
+    tolerance = np.quantile(np.delete(indicator, limited), 0.75)
+    modal = refine_by_modal_decay(mesh, state, tolerance=tolerance)
+    assert not modal.marked[limited] and modal.marked.any()
+
+    gradient = gradient_indicator(mesh, state, reference)
+    assert gradient.argmax() == limited
+    marked = (gradient >= 0.3 * gradient.max()) | (indicator >= tolerance)
+    assert marked[limited] and np.all(marked[modal.marked])
+    refined, parent = refine_elements(mesh, marked)
+    solver_for(refined)
+    transferred = transfer_state(mesh, refined, parent, state, reference)
+    assert transferred.shape == (reference.num_nodes, refined.num_elements, 4)
+
+
+def test_modal_results_are_read_only(reference):
+    mesh = rectangle_mesh(2, 2)
+    result = refine_by_modal_decay(mesh, modal_state(reference, np.full(8, 0.5)), tolerance=0.1)
+    for array in (result.state, result.parent, result.indicator, result.marked):
+        assert not array.flags.writeable
+
+
+def test_invalid_modal_input_is_rejected(reference):
+    mesh = rectangle_mesh(2, 2)
+    state = physical_state(mesh, reference)
+    for tolerance in (0.0, -0.1, 1.5, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="tolerance"):
+            refine_by_modal_decay(mesh, state, tolerance=tolerance)
+    with pytest.raises(ValueError, match="min_edge_length"):
+        refine_by_modal_decay(mesh, state, tolerance=0.1, min_edge_length=float("nan"))
+    with pytest.raises(ValueError, match="state must have shape"):
+        refine_by_modal_decay(mesh, state[:, :-1], tolerance=0.1)
+    with pytest.raises(ValueError, match="state must have shape"):
+        modal_indicator(state[..., 0])
+    bad = state.copy()
+    bad[0, 0, 0] = np.inf
+    with pytest.raises(ValueError, match="finite"):
+        modal_indicator(bad)
+    with pytest.raises(ValueError, match="finite"):
+        refine_by_modal_decay(mesh, bad, tolerance=0.1)

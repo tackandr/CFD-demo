@@ -4,6 +4,7 @@
 - Date: 2026-11-30
 - Approval: User, 2026-11-30 (red-green closure and relative-threshold marking, then the full decision with the implementation request)
 - Amendment: 2026-11-30, limiter compatibility (see Decision). Approval: User, 2026-11-30 ("Fix in refinement": promote the parent of any limiter-rejected element to red and repeat). The additional step of splitting neighbors, for children that splitting their parent cannot fix, extends that decision and awaits the user's confirmation.
+- Extended by [ADR 0016](0016-modal-decay-refinement-indicator.md), which adds an error-based modal-decay indicator that reuses the closure, limiter check, and transfer of this ADR unchanged.
 
 ## Context
 
