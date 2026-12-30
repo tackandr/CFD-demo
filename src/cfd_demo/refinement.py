@@ -1,7 +1,8 @@
-"""Indicator-based local mesh refinement with red-green closure (ADRs 0014, 0016).
+"""Indicator-based local mesh refinement with red-green closure (ADRs 0014, 0016, 0017).
 
-Elements with a large density gradient (ADR 0014) or a large share of the
-density in the highest-degree modes (ADR 0016) are split into four triangles
+Elements with a large density gradient (ADR 0014), a large share of the
+density in the highest-degree modes (ADR 0016), or a large density gradient in
+element coordinates (ADR 0017) are split into four triangles
 (red refinement). Neighbors are split as needed to keep the mesh conforming (ADR
 0007): an element with one split edge is bisected (green), and an element with
 two or three split edges is split into four. The nodal solution is transferred
@@ -32,7 +33,7 @@ def _read_only(array: np.ndarray) -> np.ndarray:
 
 @dataclass(frozen=True, eq=False)
 class RefinementResult:
-    """Outcome of :func:`refine_by_gradient` or :func:`refine_by_modal_decay`.
+    """Outcome of a ``refine_by_*`` function of this module.
 
     Attributes:
         mesh: The refined conforming mesh, with the boundary tags of the input.
@@ -41,7 +42,8 @@ class RefinementResult:
         indicator: Indicator of the criterion that was used, per old element,
             (K,): the maximum nodal density-gradient magnitude for
             :func:`refine_by_gradient`, the modal-decay fraction for
-            :func:`refine_by_modal_decay`.
+            :func:`refine_by_modal_decay`, the element-coordinate gradient for
+            :func:`refine_by_element_gradient`.
         marked: Old elements marked by the indicator, (K,) bool. Closure and
             the limiter check may split further elements.
     """
@@ -62,6 +64,13 @@ def _check_state(mesh: TriangleMesh, reference: ReferenceTriangle, state) -> np.
     return state
 
 
+def _check_marking_arguments(name: str, value: float, min_edge_length: float) -> None:
+    if not (np.isfinite(value) and 0.0 < value <= 1.0):
+        raise ValueError(f"{name} must be in (0, 1].")
+    if not (np.isfinite(min_edge_length) and min_edge_length >= 0.0):
+        raise ValueError("min_edge_length must be finite and nonnegative.")
+
+
 def gradient_indicator(mesh: TriangleMesh, state, reference: ReferenceTriangle | None = None) -> np.ndarray:
     """Maximum over each element's nodes of the density gradient magnitude.
 
@@ -78,6 +87,37 @@ def gradient_indicator(mesh: TriangleMesh, state, reference: ReferenceTriangle |
     return np.hypot(rho_x, rho_y).max(axis=0)
 
 
+def _nodal_density(state, reference: ReferenceTriangle) -> np.ndarray:
+    """Finite nodal density (Np, K) of a state of shape (Np, K, nvar)."""
+    state = np.asarray(state, dtype=np.float64)
+    if state.ndim != 3 or state.shape[0] != reference.num_nodes:
+        raise ValueError(f"state must have shape ({reference.num_nodes}, K, nvar).")
+    if not np.all(np.isfinite(state)):
+        raise ValueError("state must be finite.")
+    return state[..., 0]
+
+
+def element_gradient_indicator(state, reference: ReferenceTriangle | None = None) -> np.ndarray:
+    """Density gradient in element coordinates relative to the mesh-wide density range.
+
+    ``state`` is the nodal conserved state of shape (Np, K, nvar) with density
+    as component 0. With ``rho_r`` and ``rho_s`` the nodal derivatives with
+    respect to the reference coordinates (ADR 0008), the result is
+    ``2 max_n sqrt(rho_r^2 + rho_s^2) / (max rho - min rho)``, where the range
+    is taken over all nodes of the mesh (ADR 0017). It estimates the density
+    change along an element edge as a fraction of the total change, so it
+    scales with the element size for a smooth field and stays near the jump for
+    a discontinuity. It is 0 where the density is uniform, and for every
+    element when the mesh-wide range is round-off.
+    """
+    reference = reference or build_reference_triangle()
+    rho = _nodal_density(state, reference)
+    density_range = rho.max() - rho.min()
+    if density_range <= ROUNDOFF_FACTOR * np.abs(rho).max():
+        return np.zeros(rho.shape[1])
+    return 2.0 * np.hypot(reference.dr @ rho, reference.ds @ rho).max(axis=0) / density_range
+
+
 def modal_indicator(state, reference: ReferenceTriangle | None = None) -> np.ndarray:
     """Fraction of each element's density energy in its highest-degree modes.
 
@@ -92,12 +132,8 @@ def modal_indicator(state, reference: ReferenceTriangle | None = None) -> np.nda
     (linear) element has an indicator of 0 even where it contains a shock.
     """
     reference = reference or build_reference_triangle()
-    state = np.asarray(state, dtype=np.float64)
-    if state.ndim != 3 or state.shape[0] != reference.num_nodes:
-        raise ValueError(f"state must have shape ({reference.num_nodes}, K, nvar).")
-    if not np.all(np.isfinite(state)):
-        raise ValueError("state must be finite.")
-    coefficients = np.linalg.solve(reference.vandermonde, state[..., 0])
+    rho = _nodal_density(state, reference)
+    coefficients = np.linalg.solve(reference.vandermonde, rho)
     top = np.array([i + j == reference.degree for i, j in mode_indices(reference.degree)])
     energy = np.sum(coefficients**2, axis=0)
     top_energy = np.sum(coefficients[top] ** 2, axis=0)
@@ -351,14 +387,46 @@ def refine_by_modal_decay(
         ADR 0010 limiter has flattened; combine it with
         :func:`gradient_indicator` for such flows (ADR 0016).
     """
-    if not (np.isfinite(tolerance) and 0.0 < tolerance <= 1.0):
-        raise ValueError("tolerance must be in (0, 1].")
-    if not (np.isfinite(min_edge_length) and min_edge_length >= 0.0):
-        raise ValueError("min_edge_length must be finite and nonnegative.")
+    _check_marking_arguments("tolerance", tolerance, min_edge_length)
     reference = build_reference_triangle()
     state = _check_state(mesh, reference, state)
 
     indicator = modal_indicator(state, reference)
+    edge_length = element_geometry(mesh).edge_length
+    marked = (indicator >= tolerance) & (edge_length.max(axis=1) > min_edge_length)
+    return _refine_marked(mesh, state, reference, indicator, marked)
+
+
+def refine_by_element_gradient(
+    mesh: TriangleMesh,
+    state,
+    *,
+    tolerance: float,
+    min_edge_length: float = 0.0,
+) -> RefinementResult:
+    """Refine the elements whose density changes too much along an edge (ADR 0017).
+
+    Args:
+        mesh: The mesh to refine.
+        state: Nodal conserved state, shape (Np, K, 4), density first.
+        tolerance: Absolute bound in (0, 1] on :func:`element_gradient_indicator`.
+            An element is marked when its indicator is at least ``tolerance``.
+            The indicator scales with the element size for a smooth field, so
+            repeated refinement of a smooth feature stops by itself. There is
+            no default.
+        min_edge_length: Elements whose longest edge is at most this length
+            are never marked. A discontinuity is never resolved to a
+            tolerance, so recursive refinement of a shock needs it.
+
+    Returns:
+        The refined mesh with the transferred state, as for
+        :func:`refine_by_gradient`.
+    """
+    _check_marking_arguments("tolerance", tolerance, min_edge_length)
+    reference = build_reference_triangle()
+    state = _check_state(mesh, reference, state)
+
+    indicator = element_gradient_indicator(state, reference)
     edge_length = element_geometry(mesh).edge_length
     marked = (indicator >= tolerance) & (edge_length.max(axis=1) > min_edge_length)
     return _refine_marked(mesh, state, reference, indicator, marked)

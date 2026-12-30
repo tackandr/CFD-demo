@@ -117,6 +117,37 @@ refinement of the same region, `refine_by_gradient` can raise a `ValueError`
 because the limiter would reject the mesh; use a higher `threshold` or refine
 fewer times.
 
+### Refining recursively
+
+`refine_by_gradient` compares each element with the steepest one on the mesh,
+so it always marks something and keeps splitting the finest cells at a front.
+`refine_by_element_gradient` (ADR 0017) uses the density gradient in element
+coordinates, which scales with the element size, divided by the density range
+of the whole mesh. `tolerance` is an absolute bound on that dimensionless
+number (about the density change along an element edge as a fraction of the
+total change) and has no default. A smooth feature stops being refined once its
+elements are small enough, so a loop that resamples or re-solves and refines
+again can end by itself. A shock keeps its jump at every level, so no tolerance
+resolves it, and `min_edge_length=` is what stops the loop:
+
+```python
+from cfd_demo import refine_by_element_gradient
+
+mesh, q = case.solver.mesh, result.state
+for _ in range(8):
+    refined = refine_by_element_gradient(mesh, q, tolerance=0.2, min_edge_length=0.05)
+    if not refined.marked.any():
+        break
+    mesh, q = refined.mesh, refined.state  # re-solve on `mesh` here in a real loop
+```
+
+Because the density range is taken over the whole mesh, a strong shock sets the
+scale and weak waves beside it need a smaller `tolerance`. The indicator
+depends on the vertex order of an element by up to a factor of √2, so treat
+`tolerance` as a guide. A small `tolerance` or no `min_edge_length` can reach
+the `ValueError` of the limiter check (ADR 0014) after three or four
+generations on a sheared mesh, before the marking reaches zero.
+
 ### Error-based refinement
 
 `refine_by_modal_decay` (ADR 0016) refines where the degree-four polynomial of
@@ -154,7 +185,7 @@ new_q = transfer_state(mesh, new_mesh, parent, q)
 | `src/cfd_demo/reference_element.py` | Warp-and-blend nodes and the reference operators (ADR 0003) |
 | `src/cfd_demo/euler.py`, `fluxes.py`, `limiters.py` | Euler relations, interface fluxes, and limiter functions (ADR 0004) |
 | `src/cfd_demo/mesh.py`, `boundary.py` | Conforming triangle meshes, connectivity, and tagged boundaries (ADRs 0007, 0012) |
-| `src/cfd_demo/refinement.py` | Gradient and modal-decay red-green mesh refinement and solution transfer (ADRs 0014, 0016) |
+| `src/cfd_demo/refinement.py` | Gradient, element-gradient, and modal-decay red-green mesh refinement and solution transfer (ADRs 0014, 0016, 0017) |
 | `src/cfd_demo/dg.py` | Collocated strong-form DG operator (ADR 0008) |
 | `src/cfd_demo/limiting.py` | Troubled-cell and positivity limiting (ADR 0010) |
 | `src/cfd_demo/time_integration.py`, `solver.py` | SSP-RK3 integration and the solver driver (ADR 0009) |

@@ -1,4 +1,4 @@
-"""Unit tests for indicator-based red-green mesh refinement (ADRs 0014, 0016)."""
+"""Unit tests for indicator-based red-green mesh refinement (ADRs 0014, 0016, 0017)."""
 
 from __future__ import annotations
 
@@ -20,8 +20,10 @@ from cfd_demo.mesh import (
 )
 from cfd_demo.reference_element import build_reference_triangle, mode_indices
 from cfd_demo.refinement import (
+    element_gradient_indicator,
     gradient_indicator,
     modal_indicator,
+    refine_by_element_gradient,
     refine_by_gradient,
     refine_by_modal_decay,
     refine_elements,
@@ -490,3 +492,150 @@ def test_invalid_modal_input_is_rejected(reference):
         modal_indicator(bad)
     with pytest.raises(ValueError, match="finite"):
         refine_by_modal_decay(mesh, bad, tolerance=0.1)
+
+
+# --- Gradient in element coordinates (ADR 0017) ------------------------------
+
+
+def front(width):
+    def function(x, y):
+        rho = 1.0 + 0.5 * np.tanh((x + 0.3 * y - 0.6) / width)
+        return rho, 0 * x, 0 * x, 2.0 + 0 * x
+
+    return function
+
+
+def linear_density(x, y):
+    return 1.0 + 0.7 * x - 0.4 * y, 0 * x, 0 * x, 2.0 + 0 * x
+
+
+def test_element_gradient_of_a_linear_density_is_the_edge_differences_over_the_range(reference):
+    mesh = sheared_rectangle_mesh(2, 2, slope=0.3)
+    state = nodal(mesh, reference, linear_density)
+    corner = mesh.vertices[mesh.elements]
+    values = 0.7 * corner[..., 0] - 0.4 * corner[..., 1]
+    first, second = values[:, 1] - values[:, 0], values[:, 2] - values[:, 0]
+    density_range = state[..., 0].max() - state[..., 0].min()
+    np.testing.assert_allclose(
+        element_gradient_indicator(state, reference), np.hypot(first, second) / density_range, rtol=1e-11
+    )
+
+
+def test_element_gradient_is_zero_for_a_uniform_or_round_off_range_and_invariant_to_the_scale(reference):
+    mesh = rectangle_mesh(3, 3)
+    uniform = nodal(mesh, reference, lambda x, y: (1.3 + 0 * x, 0.2 + 0 * x, 0 * x, 2.0 + 0 * x))
+    np.testing.assert_array_equal(element_gradient_indicator(uniform, reference), 0.0)
+    noisy = uniform.copy()
+    noisy[..., 0] += 1e-13 * np.random.default_rng(0).normal(size=noisy.shape[:2])
+    np.testing.assert_array_equal(element_gradient_indicator(noisy, reference), 0.0)
+
+    state = nodal(mesh, reference, smooth_wave)
+    indicator = element_gradient_indicator(state, reference)
+    other = state.copy()
+    other[..., 0] = -2.5 * state[..., 0] + 3.0
+    other[..., 1:] = np.random.default_rng(1).normal(size=state[..., 1:].shape)
+    np.testing.assert_allclose(element_gradient_indicator(other, reference), indicator, rtol=1e-11)
+
+
+def test_one_red_split_roughly_halves_the_element_gradient(reference):
+    mesh = sheared_rectangle_mesh(4, 4, slope=SHEAR)
+    refined, _ = refine_elements(mesh, np.ones(mesh.num_elements, dtype=bool))
+    coarse = element_gradient_indicator(nodal(mesh, reference, linear_density), reference).max()
+    fine = element_gradient_indicator(nodal(refined, reference, linear_density), reference).max()
+    assert 0.4 < fine / coarse < 0.75
+
+
+def refine_repeatedly(function, tolerance, passes, min_edge_length=0.0):
+    """Resample an analytic state and refine until nothing is marked."""
+    reference = build_reference_triangle()
+    mesh = rectangle_mesh(6, 6)
+    counts = []
+    for _ in range(passes):
+        result = refine_by_element_gradient(
+            mesh, nodal(mesh, reference, function), tolerance=tolerance, min_edge_length=min_edge_length
+        )
+        counts.append(int(result.marked.sum()))
+        if not result.marked.any():
+            break
+        mesh = result.mesh
+    return counts, mesh
+
+
+def test_recursive_refinement_of_a_smooth_front_stops_by_itself():
+    counts, mesh = refine_repeatedly(front(0.1), tolerance=0.2, passes=8)
+    assert counts[0] > 0 and counts[-1] == 0
+    build_connectivity(mesh)
+    # The relative-to-maximum gradient of ADR 0014 still marks cells on that mesh.
+    reference = build_reference_triangle()
+    assert refine_by_gradient(mesh, nodal(mesh, reference, front(0.1)), threshold=0.5).marked.any()
+
+
+def test_recursive_refinement_of_a_step_needs_min_edge_length():
+    counts, _ = refine_repeatedly(front(1e-4), tolerance=0.2, passes=4)
+    assert counts[-1] > 0 and len(counts) == 4
+    counts, mesh = refine_repeatedly(front(1e-4), tolerance=0.2, passes=8, min_edge_length=0.06)
+    assert counts[-1] == 0
+    assert element_geometry(mesh).edge_length.max(axis=1).min() < 0.06
+
+
+def test_element_gradient_marking_follows_the_tolerance_and_the_minimum_edge_length(reference):
+    mesh = rectangle_mesh(4, 4)
+    state = nodal(mesh, reference, lambda x, y: (1.0 + x**2, 0 * x, 0 * x, 2.0 + 0 * x))
+    indicator = element_gradient_indicator(state, reference)
+    low = refine_by_element_gradient(mesh, state, tolerance=0.2)
+    high = refine_by_element_gradient(mesh, state, tolerance=0.4)
+    np.testing.assert_allclose(low.indicator, indicator)
+    np.testing.assert_array_equal(low.marked, indicator >= 0.2)
+    assert 0 < high.marked.sum() < low.marked.sum() < mesh.num_elements
+    assert np.all(low.marked[high.marked])
+    longest = element_geometry(mesh).edge_length.max()
+    assert not refine_by_element_gradient(mesh, state, tolerance=0.2, min_edge_length=longest).marked.any()
+
+
+def test_element_gradient_sees_a_limited_linear_cell_that_the_modal_indicator_misses(reference):
+    mesh = rectangle_mesh(4, 4)
+    state = nodal(mesh, reference, smooth_wave)
+    x, y = node_coordinates(mesh, reference.r, reference.s)
+    limited = 5
+    state[:, limited, 0] = 1.0 + 10.0 * x[:, limited] - 8.0 * y[:, limited]
+    assert modal_indicator(state, reference)[limited] < 1e-24
+    result = refine_by_element_gradient(mesh, state, tolerance=0.2)
+    np.testing.assert_array_equal(np.flatnonzero(result.marked), [limited])
+
+
+@pytest.mark.parametrize("slope", [0.0, SHEAR])
+def test_element_gradient_refinement_builds_a_solver(reference, slope):
+    mesh = sheared_rectangle_mesh(8, 8, slope=slope)
+    result = refine_by_element_gradient(mesh, nodal(mesh, reference, front(0.05)), tolerance=0.2)
+    assert 0 < result.marked.sum() < mesh.num_elements
+    assert not rejected(result.mesh).any()
+    assert signed_areas(result.mesh).sum() == pytest.approx(signed_areas(mesh).sum())
+    solver_for(result.mesh)
+
+
+def test_element_gradient_results_are_read_only(reference):
+    mesh = rectangle_mesh(3, 3)
+    result = refine_by_element_gradient(mesh, nodal(mesh, reference, front(0.1)), tolerance=0.3)
+    assert result.marked.any()
+    for array in (result.state, result.parent, result.indicator, result.marked):
+        assert not array.flags.writeable
+
+
+def test_invalid_element_gradient_input_is_rejected(reference):
+    mesh = rectangle_mesh(2, 2)
+    state = physical_state(mesh, reference)
+    for tolerance in (0.0, -0.1, 1.5, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="tolerance"):
+            refine_by_element_gradient(mesh, state, tolerance=tolerance)
+    with pytest.raises(ValueError, match="min_edge_length"):
+        refine_by_element_gradient(mesh, state, tolerance=0.1, min_edge_length=-1.0)
+    with pytest.raises(ValueError, match="state must have shape"):
+        refine_by_element_gradient(mesh, state[:, :-1], tolerance=0.1)
+    with pytest.raises(ValueError, match="state must have shape"):
+        element_gradient_indicator(state[..., 0])
+    bad = state.copy()
+    bad[0, 0, 0] = np.nan
+    with pytest.raises(ValueError, match="finite"):
+        element_gradient_indicator(bad)
+    with pytest.raises(ValueError, match="finite"):
+        refine_by_element_gradient(mesh, bad, tolerance=0.1)
