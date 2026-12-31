@@ -30,6 +30,8 @@ DETECTION_COMPONENTS = (0, 3)
 POSITIVITY_FLOOR = 1e-13
 BISECTION_STEPS = 60
 _COEFFICIENT_TOLERANCE = 1e-12
+# Neighbor directions with a smaller sine between them are parallel to round-off.
+_PARALLEL_TOLERANCE = 1e-10
 
 
 class LimiterOperators(NamedTuple):
@@ -49,16 +51,11 @@ class LimiterOperators(NamedTuple):
     partner_face: jax.Array  # (3, K): face j paired with face i
 
 
-def neighbor_coefficients(
+def _solve_neighbor_coefficients(
     connectivity: MeshConnectivity, geometry: ElementGeometry
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Nonnegative Cockburn-Shu coefficients for every face.
-
-    For face i of element K0 with barycenter b0 and face midpoint m_i, find a
-    face j != i and alpha, beta >= 0 with m_i - b0 = alpha (b_i - b0) +
-    beta (b_j - b0). Boundary neighbors use the barycenter of b0 reflected
-    across the face. Returns ``(alpha, beta, partner_face)``, each (K, 3).
-    """
+    """Coefficients of :func:`neighbor_coefficients`; ``partner_face`` is -1
+    for a face without nonnegative coefficients."""
     centroid = geometry.centroid
     midpoint = geometry.face_midpoint  # (K, 3, 2)
     normal = geometry.normal
@@ -79,20 +76,44 @@ def neighbor_coefficients(
             other = (face + shift) % 3
             di, dj, t = d[:, face], d[:, other], target[:, face]
             determinant = di[:, 0] * dj[:, 1] - di[:, 1] * dj[:, 0]
-            safe = np.where(determinant == 0.0, 1.0, determinant)
+            # Opposite neighbors span a line, not a cone. Round-off can leave a
+            # tiny determinant that would give coefficients of about 1e15.
+            scale = np.linalg.norm(di, axis=1) * np.linalg.norm(dj, axis=1)
+            independent = np.abs(determinant) > _PARALLEL_TOLERANCE * scale
+            safe = np.where(independent, determinant, 1.0)
             a = (t[:, 0] * dj[:, 1] - t[:, 1] * dj[:, 0]) / safe
             b = (di[:, 0] * t[:, 1] - di[:, 1] * t[:, 0]) / safe
-            valid = (determinant != 0.0) & (a >= -_COEFFICIENT_TOLERANCE) & (b >= -_COEFFICIENT_TOLERANCE)
+            valid = independent & (a >= -_COEFFICIENT_TOLERANCE) & (b >= -_COEFFICIENT_TOLERANCE)
             choose = valid & (partner[:, face] < 0)
             alpha[choose, face] = np.maximum(a[choose], 0.0)
             beta[choose, face] = np.maximum(b[choose], 0.0)
             partner[choose, face] = other
+    return alpha, beta, partner
+
+
+def neighbor_coefficients(
+    connectivity: MeshConnectivity, geometry: ElementGeometry
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Nonnegative Cockburn-Shu coefficients for every face.
+
+    For face i of element K0 with barycenter b0 and face midpoint m_i, find a
+    face j != i and alpha, beta >= 0 with m_i - b0 = alpha (b_i - b0) +
+    beta (b_j - b0). Boundary neighbors use the barycenter of b0 reflected
+    across the face. Returns ``(alpha, beta, partner_face)``, each (K, 3).
+    """
+    alpha, beta, partner = _solve_neighbor_coefficients(connectivity, geometry)
     if np.any(partner < 0):
         element, face = np.argwhere(partner < 0)[0]
         raise ValueError(
             f"No nonnegative Cockburn-Shu neighbor coefficients for face {face} of element {element}."
         )
     return alpha, beta, partner
+
+
+def rejected_elements(connectivity: MeshConnectivity, geometry: ElementGeometry) -> np.ndarray:
+    """Elements with a face that has no nonnegative Cockburn-Shu coefficients,
+    shape (K,). The solver cannot be built on a mesh with any such element."""
+    return np.any(_solve_neighbor_coefficients(connectivity, geometry)[2] < 0, axis=1)
 
 
 def ghost_averages(boundary_kind: np.ndarray, boundary_state: np.ndarray, face_weights: np.ndarray) -> np.ndarray:

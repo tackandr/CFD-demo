@@ -7,8 +7,8 @@ import pytest
 
 from cfd_demo.boundary import FixedState, SlipWall
 from cfd_demo.euler import conserved_to_primitive, pressure, primitive_to_conserved, sound_speed
-from cfd_demo.limiting import POSITIVITY_FLOOR, apply_limiters
-from cfd_demo.mesh import element_geometry, rectangle_mesh
+from cfd_demo.limiting import POSITIVITY_FLOOR, apply_limiters, rejected_elements
+from cfd_demo.mesh import TriangleMesh, build_connectivity, element_geometry, rectangle_mesh
 from cfd_demo.solver import DEFAULT_CFL, EulerSolver, SolverConfig, SolverError
 from cfd_demo.time_integration import time_step_geometry
 
@@ -72,6 +72,20 @@ def test_troubled_cell_limiter_flattens_an_oscillation():
     basis = reference.linear_midpoint_basis
     assert np.allclose(basis @ projected, limited[:, target, 0], atol=1e-12)
     assert np.abs(solver.cell_averages(limited) - solver.cell_averages(q)).max() < 1e-12
+
+
+def test_opposite_neighbors_give_no_limiter_coefficients():
+    """Neighbors in exactly opposite directions span a line, not a cone (ADR
+    0010). Round-off in their determinant must not turn them into a valid pair
+    with coefficients of about 1e16."""
+    vertices = np.array([(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (-2.1, -0.2), (0.7, 0.4), (-1.0, 0.4)])
+    elements = np.array([(0, 1, 2), (1, 0, 3), (2, 1, 4), (0, 2, 5)])
+    boundary = np.array([(0, 3), (3, 1), (1, 4), (4, 2), (2, 5), (5, 0)])
+    mesh = TriangleMesh(vertices, elements, {"wall": boundary})
+    geometry = element_geometry(mesh)
+    below, beyond = geometry.centroid[[1, 2]] - geometry.centroid[0]
+    assert np.allclose(below, -3.0 * beyond)
+    assert rejected_elements(build_connectivity(mesh), geometry)[0]
 
 
 def test_unlimited_skips_slope_limiting_but_keeps_positivity():

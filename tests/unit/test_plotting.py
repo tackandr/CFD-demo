@@ -1,7 +1,7 @@
-"""Unit tests for the oblique shock plot function (ADR 0013).
+"""Unit tests for the plot functions (ADRs 0013 and 0015).
 
-The state is sampled from the exact solution at the solver's nodes, so no solver
-run is needed.
+The oblique shock state is sampled from the exact solution at the solver's nodes,
+so no solver run is needed.
 """
 
 from __future__ import annotations
@@ -17,7 +17,9 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
 from cfd_demo.cases import OBLIQUE_GAMMA, OBLIQUE_HEIGHT, OBLIQUE_LENGTH, oblique_shock  # noqa: E402
-from cfd_demo.plotting import PLOT_FIELDS, element_triangulation, plot_oblique_shock  # noqa: E402
+from cfd_demo.mesh import rectangle_mesh, sheared_rectangle_mesh  # noqa: E402
+from cfd_demo.plotting import PLOT_FIELDS, element_triangulation, plot_mesh, plot_oblique_shock  # noqa: E402
+from cfd_demo.refinement import refine_elements  # noqa: E402
 
 NX = NY = 8
 DEGREE_FOUR_SUB_TRIANGLES = 16
@@ -154,6 +156,58 @@ def test_invalid_arguments(case, exact_state):
         plot_oblique_shock(case, exact_state, "entropy")
     with pytest.raises(ValueError, match="Expected a state of shape"):
         plot_oblique_shock(case, exact_state[:, :-1])
+
+
+def drawn_edges(ax):
+    """Set of (point, point) pairs drawn by ``triplot``, whose line holds one
+    NaN-terminated segment per edge."""
+    line = ax.lines[0]  # triplot adds a second, empty line for markers
+    points = np.stack(line.get_data(), axis=-1).reshape(-1, 3, 2)[:, :2]
+    return [frozenset(map(tuple, edge)) for edge in points]
+
+
+def mesh_edges(mesh):
+    vertices = mesh.vertices
+    return {
+        frozenset((tuple(vertices[a]), tuple(vertices[b])))
+        for element in mesh.elements
+        for a, b in zip(element, np.roll(element, -1))
+    }
+
+
+@pytest.mark.parametrize("refined", [False, True])
+def test_plot_mesh_draws_each_edge_once(refined):
+    mesh = rectangle_mesh(3, 3)
+    if refined:
+        mesh, _ = refine_elements(mesh, np.arange(mesh.num_elements) == 4)
+    edges = drawn_edges(plot_mesh(mesh))
+    assert len(edges) == len(set(edges))
+    assert set(edges) == mesh_edges(mesh)
+
+
+def test_plot_mesh_labels_styling_and_limits():
+    mesh = sheared_rectangle_mesh(4, 2, slope=0.5)
+    ax = plot_mesh(mesh, color="red", linewidth=2.0)
+    line = ax.lines[0]
+    assert (line.get_color(), line.get_linewidth()) == ("red", 2.0)
+    assert ax.get_aspect() == 1.0
+    assert (ax.get_xlabel(), ax.get_ylabel(), ax.get_title()) == ("x", "y", "Mesh: 16 elements")
+    for limits, coordinate in ((ax.get_xlim(), mesh.vertices[:, 0]), (ax.get_ylim(), mesh.vertices[:, 1])):
+        assert limits[0] <= coordinate.min() and limits[1] >= coordinate.max()
+
+
+def test_plot_mesh_draws_on_the_given_axes_and_can_be_saved(tmp_path):
+    assert plt.get_fignums() == []
+    created = plot_mesh(rectangle_mesh(2, 2))
+    assert plt.get_fignums() == [created.figure.number]
+
+    _, ax = plt.subplots()
+    figures = plt.get_fignums()
+    assert plot_mesh(rectangle_mesh(2, 2), ax=ax) is ax
+    assert plt.get_fignums() == figures
+    path = tmp_path / "mesh.png"
+    ax.figure.savefig(path)
+    assert path.stat().st_size > 0
 
 
 def run_python(code):
