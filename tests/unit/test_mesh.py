@@ -14,6 +14,7 @@ from cfd_demo.mesh import (
     element_geometry,
     node_coordinates,
     pair_face_nodes,
+    ramp_channel_mesh,
     rectangle_mesh,
     sheared_rectangle_mesh,
     signed_areas,
@@ -40,6 +41,28 @@ def test_rectangle_mesh_counts_and_orientation():
     assert sorted(mesh.boundary_edges) == ["bottom", "left", "right", "top"]
     assert len(mesh.boundary_edges["bottom"]) == nx
     assert len(mesh.boundary_edges["left"]) == ny
+
+
+def test_ramp_channel_mesh_follows_the_walls():
+    """ADR 0020: the bottom rises up to the ramp end and is then flat, the top
+    is flat, and the tags are those of the rectangle."""
+    slope = 0.2
+    mesh = ramp_channel_mesh(8, 3, length=4.0, height=1.0, ramp_length=2.0, slope=slope)
+    x, y = mesh.vertices[:, 0], mesh.vertices[:, 1]
+    tagged = {tag: np.unique(edges) for tag, edges in mesh.boundary_edges.items()}
+    assert np.allclose(y[tagged["bottom"]], slope * np.minimum(x[tagged["bottom"]], 2.0))
+    assert np.allclose(y[tagged["top"]], 1.0)
+    assert np.allclose(x[tagged["left"]], 0.0)
+    assert np.allclose(x[tagged["right"]], 4.0)
+    areas = signed_areas(mesh)
+    assert np.all(areas > 0.0)
+    # Rectangle minus the ramp triangle and the raised floor behind it.
+    assert areas.sum() == pytest.approx(4.0 - slope * (0.5 * 2.0**2 + 2.0 * 2.0))
+
+
+def test_ramp_channel_mesh_needs_the_ramp_end_on_a_grid_line():
+    with pytest.raises(ValueError, match="grid line"):
+        ramp_channel_mesh(5, 2, length=4.0, height=1.0, ramp_length=2.0, slope=0.2)
 
 
 def test_rectangle_mesh_element_ordering_is_documented():

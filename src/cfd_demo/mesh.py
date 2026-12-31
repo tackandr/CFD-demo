@@ -1,4 +1,4 @@
-"""Conforming triangle meshes with tagged boundaries (ADRs 0007 and 0012).
+"""Conforming triangle meshes with tagged boundaries (ADRs 0007, 0012, and 0020).
 
 All mesh processing happens on the host in NumPy float64. Elements list their
 vertices counterclockwise; local face ``f`` joins local vertices ``f`` and
@@ -133,6 +133,40 @@ def sheared_rectangle_mesh(
     vertices = np.array(mesh.vertices)
     vertices[:, 1] += slope * vertices[:, 0]
     return TriangleMesh(vertices=vertices, elements=mesh.elements, boundary_edges=mesh.boundary_edges)
+
+
+def ramp_channel_mesh(
+    nx: int,
+    ny: int,
+    *,
+    length: float,
+    height: float,
+    ramp_length: float,
+    slope: float,
+) -> TriangleMesh:
+    """:func:`rectangle_mesh` mapped onto a channel with a flat top at
+    ``y = height`` whose bottom rises with ``slope`` up to ``x = ramp_length``
+    and is horizontal after it (ADR 0020).
+
+    Each column of vertices is stretched uniformly between the bottom and the
+    top. Element ordering and boundary tags are those of
+    :func:`rectangle_mesh`. ``ramp_length`` must lie on a grid line, so that the
+    bottom faces follow the wall exactly.
+    """
+    if not (np.isfinite(length) and np.isfinite(height) and length > 0.0 and height > 0.0):
+        raise ValueError("length and height must be finite and positive.")
+    if not 0.0 < ramp_length <= length:
+        raise ValueError("ramp_length must lie in (0, length].")
+    if not (np.isfinite(slope) and slope * ramp_length < height):
+        raise ValueError("slope must be finite and the ramp must stay below the top wall.")
+    mesh = rectangle_mesh(nx, ny, (0.0, length), (0.0, 1.0))
+    columns = nx * ramp_length / length
+    if abs(columns - round(columns)) > 1e-9:
+        raise ValueError(f"The ramp must end on a grid line; {nx} columns do not give one at x = {ramp_length}.")
+    x, eta = mesh.vertices[:, 0], mesh.vertices[:, 1]
+    bottom = slope * np.minimum(x, ramp_length)
+    y = (1.0 - eta) * bottom + eta * height
+    return TriangleMesh(vertices=np.stack([x, y], axis=-1), elements=mesh.elements, boundary_edges=mesh.boundary_edges)
 
 
 @dataclass(frozen=True, eq=False)

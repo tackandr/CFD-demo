@@ -1,4 +1,4 @@
-"""Boundary conditions applied through the numerical flux (ADRs 0007, 0012).
+"""Boundary conditions applied through the numerical flux (ADRs 0007, 0012, 0020).
 
 A boundary condition only supplies the exterior state of the selected
 interface flux; it never modifies interior values.
@@ -14,6 +14,7 @@ import numpy as np
 SLIP_WALL = 1
 FIXED_STATE = 2
 EXACT_STATE = 3
+PRESSURE_OUTLET = 4
 
 
 @dataclass(frozen=True)
@@ -74,4 +75,24 @@ class ExactState:
         return values
 
 
-BoundaryCondition = SlipWall | FixedState | ExactState
+@dataclass(frozen=True)
+class PressureOutlet:
+    """Outflow with a prescribed static pressure (ADR 0020).
+
+    Where the outward normal velocity is below the sound speed, the exterior
+    state has the interior density and momentum and this pressure. Elsewhere it
+    is the interior state. Backflow is treated by the same rule, which is only
+    a crude condition for it.
+    """
+
+    pressure: float
+    kind: int = PRESSURE_OUTLET
+
+    def __post_init__(self) -> None:
+        pressure = float(self.pressure)
+        if not (np.isfinite(pressure) and pressure > 0.0):
+            raise ValueError("PressureOutlet needs a finite positive pressure.")
+        object.__setattr__(self, "pressure", pressure)
+
+
+BoundaryCondition = SlipWall | FixedState | ExactState | PressureOutlet

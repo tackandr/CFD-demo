@@ -1,5 +1,6 @@
 """Troubled-cell slope limiting and nodal positivity limiting (ADR 0010,
-amended by ADR 0012 for exact-state ghost cells).
+amended by ADR 0012 for exact-state and ADR 0020 for pressure-outlet ghost
+cells).
 
 Applied after every Runge-Kutta stage. Both steps preserve cell averages.
 """
@@ -13,8 +14,8 @@ import jax.numpy as jnp
 import numpy as np
 from jax import lax
 
-from .boundary import EXACT_STATE, SLIP_WALL
-from .dg import is_prescribed, mirror_state
+from .boundary import EXACT_STATE, PRESSURE_OUTLET, SLIP_WALL
+from .dg import is_prescribed, mirror_state, outlet_state
 from .euler import pressure
 from .limiters import LimiterFunction
 from .mesh import ElementGeometry, MeshConnectivity
@@ -42,10 +43,10 @@ class LimiterOperators(NamedTuple):
     p1_midpoint: jax.Array  # (3, Np): P1-projection values at face midpoints
     linear_basis: jax.Array  # (Np, 3): linear midpoint basis at the nodes
     neighbor: jax.Array  # (3, K): neighbor element, or the element itself on boundaries
-    neighbor_kind: jax.Array  # (3, K): 0 interior, SLIP_WALL, FIXED_STATE, or EXACT_STATE
+    neighbor_kind: jax.Array  # (3, K): 0 interior, SLIP_WALL, FIXED_STATE, EXACT_STATE, or PRESSURE_OUTLET
     normal_x: jax.Array  # (3, K)
     normal_y: jax.Array  # (3, K)
-    prescribed_state: jax.Array  # (3, K, 4): ghost averages of fixed- and exact-state faces
+    prescribed_state: jax.Array  # (3, K, 4): ghost averages of fixed/exact faces; outlet pressure last
     alpha: jax.Array  # (3, K)
     beta: jax.Array  # (3, K)
     partner_face: jax.Array  # (3, K): face j paired with face i
@@ -161,20 +162,32 @@ def _minmod(a, b):
     return jnp.where(a * b > 0.0, jnp.sign(a) * jnp.minimum(jnp.abs(a), jnp.abs(b)), 0.0)
 
 
-def neighbor_averages(averages, operators: LimiterOperators):
+def neighbor_averages(averages, operators: LimiterOperators, gamma: float):
     """Averages of face neighbors or boundary ghost cells, shape (3, K, 4)."""
     interior = averages[operators.neighbor]
     wall = mirror_state(averages[None], operators.normal_x, operators.normal_y)
+    # On a boundary face the "neighbor" is the element itself.
+    outlet = outlet_state(
+        interior, operators.prescribed_state[..., 3], operators.normal_x, operators.normal_y, gamma
+    )
     kind = operators.neighbor_kind[..., None]
-    return jnp.where(kind == SLIP_WALL, wall, jnp.where(is_prescribed(kind), operators.prescribed_state, interior))
+    return jnp.where(
+        kind == SLIP_WALL,
+        wall,
+        jnp.where(
+            kind == PRESSURE_OUTLET,
+            outlet,
+            jnp.where(is_prescribed(kind), operators.prescribed_state, interior),
+        ),
+    )
 
 
-def troubled_cell_limit(q, averages, operators: LimiterOperators, phi: LimiterFunction):
+def troubled_cell_limit(q, averages, operators: LimiterOperators, phi: LimiterFunction, gamma: float):
     """Cockburn-Shu troubled-cell limiter, component-wise in conserved variables.
 
     Returns the limited solution and a boolean troubled-cell indicator (K,).
     """
-    differences = neighbor_averages(averages, operators) - averages[None]
+    differences = neighbor_averages(averages, operators, gamma) - averages[None]
     paired = jnp.take_along_axis(differences, operators.partner_face[..., None], axis=0)
     scaled_neighbor = NEIGHBOR_FACTOR * (
         operators.alpha[..., None] * differences + operators.beta[..., None] * paired
@@ -244,7 +257,7 @@ def apply_limiters(q, operators: LimiterOperators, phi: LimiterFunction, gamma: 
     """
     averages = jnp.einsum("i,ikc->kc", operators.average_weights, q)
     if limit_slopes:
-        q, troubled = troubled_cell_limit(q, averages, operators, phi)
+        q, troubled = troubled_cell_limit(q, averages, operators, phi, gamma)
         troubled_count = jnp.sum(troubled)
     else:
         troubled_count = jnp.zeros((), dtype=jnp.int32)
