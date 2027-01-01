@@ -81,6 +81,16 @@ plt.show()  # or ax.figure.savefig("density.png")
 Pass `ax=` to draw on existing axes, `show_mesh=True` to add the element edges,
 and `show_exact_shock=False` to hide the exact shock line.
 
+`plot_solution` (ADR 0021) draws a field of any case's solution, with the slip
+walls in black. It takes the solver that the state belongs to, and the same
+fields, `ax=`, `show_mesh=` and `cmap=` as `plot_oblique_shock`:
+
+```python
+from cfd_demo.plotting import plot_solution
+
+plot_solution(case.solver, result.state, "mach")
+```
+
 `plot_mesh` (ADR 0015) draws the element edges of any mesh, for example a
 refined one, and also takes `ax=`, `color=`, and `linewidth=`:
 
@@ -186,12 +196,13 @@ time. It takes about nine minutes on two CPUs:
 
 ```python
 from cfd_demo import ramp_channel, run_ramp_channel
-from cfd_demo.plotting import plot_mesh
+from cfd_demo.plotting import plot_mesh, plot_solution
 
 case = ramp_channel(flux="rusanov", limiter="minmod")
 levels = run_ramp_channel(case)  # coarsest first
 for level in levels:
     print(level.solver.mesh.num_elements, level.result.min_pressure)
+    plot_solution(level.solver, level.result.state, "mach")
 plot_mesh(levels[-1].solver.mesh)
 ```
 
@@ -214,6 +225,6 @@ verified against an exact solution.
 | `src/cfd_demo/limiting.py` | Troubled-cell and positivity limiting (ADR 0010) |
 | `src/cfd_demo/time_integration.py`, `solver.py` | SSP-RK3 integration and the solver driver (ADR 0009) |
 | `src/cfd_demo/cases.py` | The Sod shock tube (ADR 0005), oblique shock (ADR 0011), and ramp channel (ADR 0020) setups |
-| `src/cfd_demo/plotting.py` | The matplotlib mesh and oblique shock plots, an optional extra (ADRs 0013, 0015) |
+| `src/cfd_demo/plotting.py` | The matplotlib mesh, solution, and oblique shock plots, an optional extra (ADRs 0013, 0015, 0021) |
 | `tests/unit/` | Unit tests of the components above |
 | `tests/verification/` | The ADR 0005 and ADR 0011 verification cases with independent exact solutions |
