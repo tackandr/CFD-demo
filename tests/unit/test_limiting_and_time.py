@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from cfd_demo.boundary import FixedState, SlipWall
+from cfd_demo.boundary import PRESSURE_OUTLET, FixedState, PressureOutlet, SlipWall
 from cfd_demo.euler import conserved_to_primitive, pressure, primitive_to_conserved, sound_speed
-from cfd_demo.limiting import POSITIVITY_FLOOR, apply_limiters, rejected_elements
+from cfd_demo.limiting import POSITIVITY_FLOOR, apply_limiters, neighbor_averages, rejected_elements
 from cfd_demo.mesh import TriangleMesh, build_connectivity, element_geometry, rectangle_mesh
 from cfd_demo.solver import DEFAULT_CFL, EulerSolver, SolverConfig, SolverError
 from cfd_demo.time_integration import time_step_geometry
@@ -86,6 +87,18 @@ def test_opposite_neighbors_give_no_limiter_coefficients():
     below, beyond = geometry.centroid[[1, 2]] - geometry.centroid[0]
     assert np.allclose(below, -3.0 * beyond)
     assert rejected_elements(build_connectivity(mesh), geometry)[0]
+
+
+def test_limiter_ghost_of_a_pressure_outlet_applies_the_outlet_rule():
+    """ADR 0020: the ghost average of an outlet face is the outlet exterior
+    state of the element's own average."""
+    conditions = {**fixed_state_conditions(FREE_STREAM), "right": PressureOutlet(2.5)}
+    solver = make_solver(rectangle_mesh(3, 2), conditions)
+    averages = jnp.asarray(uniform_state(solver, (1.2, 0.5, 0.0, 0.9))[0])
+    ghosts = np.asarray(neighbor_averages(averages, solver.limiter_operators, GAMMA))
+    outlet = np.asarray(solver.limiter_operators.neighbor_kind) == PRESSURE_OUTLET
+    assert outlet.sum() == 2
+    assert np.allclose(pressure(ghosts[outlet], GAMMA), 2.5)
 
 
 def test_unlimited_skips_slope_limiting_but_keeps_positivity():

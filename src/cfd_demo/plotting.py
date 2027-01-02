@@ -1,4 +1,5 @@
-"""Two-dimensional matplotlib plots of meshes and the oblique shock case (ADRs 0013 and 0015).
+"""Two-dimensional matplotlib plots of meshes, solutions, and the oblique shock
+case (ADRs 0013, 0015, and 0021).
 
 This module requires matplotlib, which is an optional dependency
 (``uv sync --extra plot``); ``import cfd_demo`` does not import it.
@@ -19,6 +20,7 @@ except ImportError as error:
         "cfd_demo.plotting requires matplotlib; install the 'plot' extra, for example with `uv sync --extra plot`."
     ) from error
 
+from .boundary import SlipWall
 from .cases import ObliqueShockCase
 from .euler import conserved_to_primitive
 from .mesh import TriangleMesh
@@ -99,6 +101,75 @@ def plot_mesh(mesh: TriangleMesh, *, ax: Axes | None = None, color: str = "0.2",
     return ax
 
 
+def _draw_field(
+    solver: EulerSolver, state: np.ndarray, field: str, ax: Axes | None, show_mesh: bool, cmap: str
+) -> Axes:
+    """Draw ``field`` element by element, with its colorbar and optionally the mesh."""
+    state = np.asarray(state, dtype=np.float64)
+    if state.shape != solver.state_shape:
+        raise ValueError(f"Expected a state of shape {solver.state_shape}, got {state.shape}.")
+    values = field_values(state, field, solver.config.gamma)
+
+    if ax is None:
+        _, ax = plt.subplots()
+    triangulation = element_triangulation(solver)
+    image = ax.tripcolor(triangulation, values.T.ravel(), shading="gouraud", cmap=cmap)
+    ax.figure.colorbar(image, ax=ax, label=_FIELDS[field])
+    if show_mesh:
+        mesh = solver.mesh
+        edges = Triangulation(mesh.vertices[:, 0], mesh.vertices[:, 1], mesh.elements)
+        ax.triplot(edges, color="0.7", linewidth=0.3)
+    ax.set_aspect("equal")
+    ax.set_xlabel("x")
+    ax.set_ylabel("y")
+    return ax
+
+
+def _draw_walls(ax: Axes, mesh: TriangleMesh, edges: np.ndarray) -> None:
+    ax.add_collection(LineCollection(mesh.vertices[edges], colors="black", linewidths=2.0, label="Wall"))
+
+
+def plot_solution(
+    solver: EulerSolver,
+    state: np.ndarray,
+    field: str = "density",
+    *,
+    ax: Axes | None = None,
+    show_mesh: bool = False,
+    cmap: str = "viridis",
+) -> Axes:
+    """Plot ``field`` of a nodal solution of any case (ADR 0021).
+
+    Args:
+        solver: The solver that ``state`` belongs to, for example
+            ``case.solver`` or ``RampChannelLevel.solver``.
+        state: Nodal conserved solution of shape ``solver.state_shape``.
+        field: One of ``density``, ``pressure``, ``mach``, ``u``, or ``v``.
+        ax: Axes to draw on; a new figure is created with
+            ``matplotlib.pyplot.subplots`` if omitted.
+        show_mesh: Also draw the element edges.
+        cmap: Matplotlib colormap name.
+
+    Returns:
+        The axes holding the plot, with slip walls in black; the colorbar is
+        added to its figure. The caller shows or saves the figure.
+
+    Raises:
+        ValueError: If ``field`` is unknown or ``state`` has the wrong shape.
+    """
+    ax = _draw_field(solver, state, field, ax, show_mesh, cmap)
+    mesh = solver.mesh
+    walls = [
+        mesh.boundary_edges[tag]
+        for tag, condition in solver.boundary_conditions.items()
+        if isinstance(condition, SlipWall)
+    ]
+    if walls:
+        _draw_walls(ax, mesh, np.concatenate(walls))
+    ax.set_title(f"{_FIELDS[field]} ({mesh.num_elements} elements)")
+    return ax
+
+
 def plot_oblique_shock(
     case: ObliqueShockCase,
     state: np.ndarray,
@@ -130,24 +201,9 @@ def plot_oblique_shock(
     Raises:
         ValueError: If ``field`` is unknown or ``state`` has the wrong shape.
     """
-    solver = case.solver
-    state = np.asarray(state, dtype=np.float64)
-    if state.shape != solver.state_shape:
-        raise ValueError(f"Expected a state of shape {solver.state_shape}, got {state.shape}.")
-    values = field_values(state, field, solver.config.gamma)
-
-    if ax is None:
-        _, ax = plt.subplots()
-    triangulation = element_triangulation(solver)
-    image = ax.tripcolor(triangulation, values.T.ravel(), shading="gouraud", cmap=cmap)
-    ax.figure.colorbar(image, ax=ax, label=_FIELDS[field])
-
-    mesh = solver.mesh
-    if show_mesh:
-        edges = Triangulation(mesh.vertices[:, 0], mesh.vertices[:, 1], mesh.elements)
-        ax.triplot(edges, color="0.7", linewidth=0.3)
-    wall = LineCollection(mesh.vertices[mesh.boundary_edges["bottom"]], colors="black", linewidths=2.0, label="Wall")
-    ax.add_collection(wall)
+    ax = _draw_field(case.solver, state, field, ax, show_mesh, cmap)
+    mesh = case.solver.mesh
+    _draw_walls(ax, mesh, mesh.boundary_edges["bottom"])
     if show_exact_shock:
         (x0, y0), (x1, y1) = _shock_segment(case)
         ax.plot(
@@ -160,9 +216,5 @@ def plot_oblique_shock(
             label="Exact shock",
         )
     ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.12), ncols=2, frameon=False)
-
-    ax.set_aspect("equal")
-    ax.set_xlabel("x")
-    ax.set_ylabel("y")
     ax.set_title(f"{_FIELDS[field]} (M = {case.exact.mach:g}, wall angle {case.exact.wall_angle:g} deg)")
     return ax

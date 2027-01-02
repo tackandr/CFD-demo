@@ -81,6 +81,16 @@ plt.show()  # or ax.figure.savefig("density.png")
 Pass `ax=` to draw on existing axes, `show_mesh=True` to add the element edges,
 and `show_exact_shock=False` to hide the exact shock line.
 
+`plot_solution` (ADR 0021) draws a field of any case's solution, with the slip
+walls in black. It takes the solver that the state belongs to, and the same
+fields, `ax=`, `show_mesh=` and `cmap=` as `plot_oblique_shock`:
+
+```python
+from cfd_demo.plotting import plot_solution
+
+plot_solution(case.solver, result.state, "mach")
+```
+
 `plot_mesh` (ADR 0015) draws the element edges of any mesh, for example a
 refined one, and also takes `ax=`, `color=`, and `linewidth=`:
 
@@ -174,18 +184,47 @@ new_mesh, parent = refine_elements(mesh, marked)
 new_q = transfer_state(mesh, new_mesh, parent, q)
 ```
 
+## Ramp channel
+
+The ramp channel of ADR 0020 is Mach 2 flow in a channel of size 4 by 1. The
+bottom wall rises at 10 degrees up to `x = 2` and is then horizontal, and the
+top wall is horizontal. The oblique shock from the ramp reflects off the top
+wall, and a terminal shock makes the outflow subsonic. `run_ramp_channel`
+solves the coarse grid of 800 triangles, then refines it twice with
+`refine_by_element_gradient`, continuing from the transferred solution each
+time. It takes about nine minutes on two CPUs:
+
+```python
+from cfd_demo import ramp_channel, run_ramp_channel
+from cfd_demo.plotting import plot_mesh, plot_solution
+
+case = ramp_channel(flux="rusanov", limiter="minmod")
+levels = run_ramp_channel(case)  # coarsest first
+for level in levels:
+    print(level.solver.mesh.num_elements, level.result.min_pressure)
+    plot_solution(level.solver, level.result.state, "mach")
+plot_mesh(levels[-1].solver.mesh)
+```
+
+The right boundary is a `PressureOutlet`: where the outflow is subsonic the
+given static pressure is imposed, and where it is supersonic the interior state
+is used. `back_pressure_ratio`, the outlet over the inflow pressure, places the
+terminal shock. The domain has a flat part behind the ramp because a wall that
+rises over the whole length gave no steady subsonic outflow. The case is not
+verified against an exact solution.
+
 ## Layout
 
 | Path | Contents |
 | --- | --- |
 | `src/cfd_demo/reference_element.py` | Warp-and-blend nodes and the reference operators (ADR 0003) |
 | `src/cfd_demo/euler.py`, `fluxes.py`, `limiters.py` | Euler relations, interface fluxes, and limiter functions (ADR 0004) |
-| `src/cfd_demo/mesh.py`, `boundary.py` | Conforming triangle meshes, connectivity, and tagged boundaries (ADRs 0007, 0012) |
+| `src/cfd_demo/mesh.py`, `boundary.py` | Conforming triangle meshes, connectivity, and tagged boundaries (ADRs 0007, 0012, 0020) |
 | `src/cfd_demo/refinement.py` | Gradient, element-gradient, and modal-decay mesh refinement with red-green-blue closure, and solution transfer (ADRs 0014, 0016 to 0019) |
 | `src/cfd_demo/dg.py` | Collocated strong-form DG operator (ADR 0008) |
 | `src/cfd_demo/limiting.py` | Troubled-cell and positivity limiting (ADR 0010) |
 | `src/cfd_demo/time_integration.py`, `solver.py` | SSP-RK3 integration and the solver driver (ADR 0009) |
-| `src/cfd_demo/cases.py` | The Sod shock tube (ADR 0005) and oblique shock (ADR 0011) setups |
-| `src/cfd_demo/plotting.py` | The matplotlib mesh and oblique shock plots, an optional extra (ADRs 0013, 0015) |
+| `src/cfd_demo/cases.py` | The Sod shock tube (ADR 0005), oblique shock (ADR 0011), and ramp channel (ADR 0020) setups |
+| `src/cfd_demo/plotting.py` | The matplotlib mesh, solution, and oblique shock plots, an optional extra (ADRs 0013, 0015, 0021) |
 | `tests/unit/` | Unit tests of the components above |
 | `tests/verification/` | The ADR 0005 and ADR 0011 verification cases with independent exact solutions |

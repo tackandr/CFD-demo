@@ -20,8 +20,8 @@ import jax.numpy as jnp
 import numpy as np
 from jax import lax
 
-from .boundary import EXACT_STATE, FIXED_STATE, SLIP_WALL, BoundaryCondition
-from .euler import cartesian_fluxes
+from .boundary import EXACT_STATE, FIXED_STATE, PRESSURE_OUTLET, SLIP_WALL, BoundaryCondition
+from .euler import cartesian_fluxes, conserved_to_primitive
 from .fluxes import InterfaceFlux
 from .mesh import MeshConnectivity, ElementGeometry, TriangleMesh, node_coordinates, pair_face_nodes
 from .reference_element import ReferenceTriangle
@@ -42,8 +42,8 @@ class DGOperators(NamedTuple):
     normal_y: jax.Array  # (3 Nfp, K)
     face_scale: jax.Array  # (3 Nfp, K): sJ / J
     exterior_index: jax.Array  # (3 Nfp, K): flat node-major index node * K + element
-    boundary_kind: jax.Array  # (3 Nfp, K): 0 interior, SLIP_WALL, FIXED_STATE, or EXACT_STATE
-    boundary_state: jax.Array  # (3 Nfp, K, 4): prescribed exterior states per face node
+    boundary_kind: jax.Array  # (3 Nfp, K): 0 interior, SLIP_WALL, FIXED_STATE, EXACT_STATE, or PRESSURE_OUTLET
+    boundary_state: jax.Array  # (3 Nfp, K, 4): prescribed exterior states per face node (see resolve)
     boundary_weight: jax.Array  # (3 Nfp, K): edge quadrature weight * sJ on boundary faces
     cell_weights: jax.Array  # (Np,): reference integration weights
     jacobian: jax.Array  # (K,)
@@ -64,7 +64,9 @@ def resolve_boundary_conditions(
 
     ``face_x`` and ``face_y`` are the physical face-node coordinates, shape
     (K, 3, Nfp). Returns kinds of shape (K, 3) and states of shape
-    (K, 3, Nfp, 4); the states are zero on interior and slip-wall faces.
+    (K, 3, Nfp, 4); the states are zero on interior and slip-wall faces. On
+    pressure-outlet faces the last component holds the prescribed pressure and
+    the others are zero.
     """
     tags = set(connectivity.boundary_tags)
     missing = sorted(tags - set(boundary_conditions))
@@ -85,6 +87,8 @@ def resolve_boundary_conditions(
             state[mask] = condition.state
         elif condition.kind == EXACT_STATE:
             state[mask] = condition.evaluate(face_x[mask], face_y[mask])
+        elif condition.kind == PRESSURE_OUTLET:
+            state[mask] = (0.0, 0.0, 0.0, condition.pressure)
         elif condition.kind != SLIP_WALL:
             raise ValueError(f"Unsupported boundary condition for tag {tag!r}: {condition!r}.")
     return kind, state
@@ -145,14 +149,28 @@ def mirror_state(q, nx, ny):
     return q - correction
 
 
-def exterior_states(q_minus, q_neighbor, operators: DGOperators):
+def outlet_state(q, outlet_pressure, nx, ny, gamma: float):
+    """Pressure-outlet exterior state of the interior state ``q`` (ADR 0020):
+    subsonic outflow takes ``outlet_pressure``, supersonic outflow keeps ``q``."""
+    rho, u, v, p = conserved_to_primitive(q, gamma)
+    subsonic = u * nx + v * ny < jnp.sqrt(jnp.maximum(gamma * p / rho, 0.0))
+    energy = q[..., 3] + jnp.where(subsonic, (outlet_pressure - p) / (gamma - 1.0), 0.0)
+    return q.at[..., 3].set(energy)
+
+
+def exterior_states(q_minus, q_neighbor, operators: DGOperators, gamma: float):
     """Exterior face states: neighbor traces, or boundary states."""
     kind = operators.boundary_kind[..., None]
     wall = mirror_state(q_minus, operators.normal_x, operators.normal_y)
+    outlet = outlet_state(q_minus, operators.boundary_state[..., 3], operators.normal_x, operators.normal_y, gamma)
     return jnp.where(
         kind == SLIP_WALL,
         wall,
-        jnp.where(is_prescribed(kind), operators.boundary_state, q_neighbor),
+        jnp.where(
+            kind == PRESSURE_OUTLET,
+            outlet,
+            jnp.where(is_prescribed(kind), operators.boundary_state, q_neighbor),
+        ),
     )
 
 
@@ -173,7 +191,7 @@ def dg_rhs(q, operators: DGOperators, flux: InterfaceFlux, gamma: float):
     ny = operators.normal_y
     q_minus = q[operators.face_nodes]
     q_neighbor = q.reshape(-1, num_variables)[operators.exterior_index]
-    q_plus = exterior_states(q_minus, q_neighbor, operators)
+    q_plus = exterior_states(q_minus, q_neighbor, operators, gamma)
     # The barrier stops XLA from recomputing the interface flux inside each of
     # its fused consumers, which costs about 30% of the operator.
     f_hat = lax.optimization_barrier(flux(q_minus, q_plus, nx, ny, gamma))

@@ -1,4 +1,4 @@
-"""Unit tests for the plot functions (ADRs 0013 and 0015).
+"""Unit tests for the plot functions (ADRs 0013, 0015, and 0021).
 
 The oblique shock state is sampled from the exact solution at the solver's nodes,
 so no solver run is needed.
@@ -16,10 +16,19 @@ matplotlib = pytest.importorskip("matplotlib")
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
-from cfd_demo.cases import OBLIQUE_GAMMA, OBLIQUE_HEIGHT, OBLIQUE_LENGTH, oblique_shock  # noqa: E402
+from cfd_demo.boundary import FixedState  # noqa: E402
+from cfd_demo.cases import OBLIQUE_GAMMA, OBLIQUE_HEIGHT, OBLIQUE_LENGTH, oblique_shock, ramp_channel  # noqa: E402
+from cfd_demo.euler import pressure  # noqa: E402
 from cfd_demo.mesh import rectangle_mesh, sheared_rectangle_mesh  # noqa: E402
-from cfd_demo.plotting import PLOT_FIELDS, element_triangulation, plot_mesh, plot_oblique_shock  # noqa: E402
+from cfd_demo.plotting import (  # noqa: E402
+    PLOT_FIELDS,
+    element_triangulation,
+    plot_mesh,
+    plot_oblique_shock,
+    plot_solution,
+)
 from cfd_demo.refinement import refine_elements  # noqa: E402
+from cfd_demo.solver import EulerSolver, SolverConfig  # noqa: E402
 
 NX = NY = 8
 DEGREE_FOUR_SUB_TRIANGLES = 16
@@ -156,6 +165,41 @@ def test_invalid_arguments(case, exact_state):
         plot_oblique_shock(case, exact_state, "entropy")
     with pytest.raises(ValueError, match="Expected a state of shape"):
         plot_oblique_shock(case, exact_state[:, :-1])
+
+
+def test_plot_solution_draws_the_field_and_the_slip_walls():
+    """ADR 0021: any case can be plotted, with the walls taken from its boundary
+    conditions."""
+    case = ramp_channel(8, 4, flux="rusanov", limiter="minmod")
+    ax = plot_solution(case.solver, case.initial_state, "pressure")
+
+    expected = pressure(case.initial_state, case.solver.config.gamma)
+    assert np.asarray(ax.collections[0].get_array()) == pytest.approx(np.asarray(expected).T.ravel())
+    (wall,) = [c for c in ax.collections if c.get_label() == "Wall"]
+    segments = np.array(wall.get_segments())
+    x, y = segments[..., 0], segments[..., 1]
+    on_top = np.isclose(y, 1.0).all(axis=1)
+    on_bottom = np.isclose(y, np.tan(np.radians(10.0)) * np.minimum(x, 2.0)).all(axis=1)
+    assert (len(segments), on_top.sum(), on_bottom.sum()) == (16, 8, 8)
+    assert ax.get_title() == "Pressure (64 elements)"
+    assert ax.get_aspect() == 1.0
+
+
+def test_plot_solution_options_and_a_mesh_without_walls():
+    far_field = FixedState.from_primitive(1.0, 0.0, 0.0, 1.0, 1.4)
+    solver = EulerSolver(
+        rectangle_mesh(2, 2),
+        {tag: far_field for tag in ("left", "right", "bottom", "top")},
+        SolverConfig(flux="rusanov", limiter="minmod", gamma=1.4),
+    )
+    state = np.broadcast_to(far_field.state, solver.state_shape)
+
+    _, ax = plt.subplots()
+    assert plot_solution(solver, state, ax=ax, show_mesh=True) is ax
+    assert not [c for c in ax.collections if c.get_label() == "Wall"]
+    assert len(ax.lines) > 0
+    with pytest.raises(ValueError, match="Expected a state of shape"):
+        plot_solution(solver, state[:, :-1])
 
 
 def drawn_edges(ax):

@@ -3,10 +3,12 @@
 
 from __future__ import annotations
 
+import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from cfd_demo.boundary import FixedState, SlipWall
+from cfd_demo.boundary import FixedState, PressureOutlet, SlipWall
+from cfd_demo.dg import outlet_state
 from cfd_demo.euler import conserved_to_primitive, primitive_to_conserved
 from cfd_demo.fluxes import INTERFACE_FLUXES
 from cfd_demo.mesh import TriangleMesh, rectangle_mesh
@@ -60,6 +62,31 @@ def test_free_stream_survives_limiting_and_a_time_step():
     assert np.abs(advanced - q).max() < 1e-11
     assert bool(report.admissible)
     assert int(report.troubled_cells) == 0
+
+
+def test_pressure_outlet_prescribes_pressure_only_for_subsonic_outflow():
+    """ADR 0020: subsonic outflow takes the outlet pressure with the interior
+    density and momentum; supersonic outflow keeps the interior state."""
+    states = ((1.2, 0.5, 0.2, 0.9), (1.2, 2.0, 0.2, 0.9))
+    q = np.stack([np.asarray(primitive_to_conserved(*state, GAMMA)) for state in states])
+    exterior = np.asarray(outlet_state(jnp.asarray(q), 2.5, 1.0, 0.0, GAMMA))
+    assert np.allclose(conserved_to_primitive(exterior[0], GAMMA), (1.2, 0.5, 0.2, 2.5))
+    assert np.allclose(exterior[1], q[1])
+    with pytest.raises(ValueError):
+        PressureOutlet(0.0)
+
+
+@pytest.mark.parametrize("velocity, outlet_pressure", [(0.4, 0.9), (2.0, 2.5)])
+def test_uniform_flow_passes_through_a_pressure_outlet(velocity, outlet_pressure):
+    """ADR 0020: a subsonic uniform state at the outlet pressure, and a
+    supersonic one at any outlet pressure, are steady, also under limiting."""
+    primitive = (1.2, velocity, 0.0, 0.9)
+    conditions = {**fixed_state_conditions(primitive), "right": PressureOutlet(outlet_pressure)}
+    solver = make_solver(rectangle_mesh(4, 3), conditions)
+    q = uniform_state(solver, primitive)
+    rhs, _ = solver.rhs(q)
+    assert np.abs(rhs).max() < 1e-11
+    assert np.abs(solver.limit(q) - q).max() < 1e-13
 
 
 def test_slip_walls_keep_a_closed_box_at_rest():
